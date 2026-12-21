@@ -1,0 +1,518 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	c "github.com/openspug/spug-agent/internal/protocol"
+)
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func TestToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	must(t, os.WriteFile(path, []byte("secret\n"), 0600))
+	for _, mode := range []os.FileMode{0600, 0400, 0604, 0640, 0700} {
+		must(t, os.Chmod(path, mode))
+		s, err := token(path, false, nil)
+		if (err == nil) != (mode == 0600 || mode == 0400) || err == nil && s != "secret" {
+			t.Errorf("mode %o", mode)
+		}
+	}
+	if s, err := token("", true, strings.NewReader("secret\n")); err != nil || s != "secret" {
+		t.Fatal("prompt")
+	}
+	for _, args := range [][]string{{"enroll", "--token", "secret"}, {"enroll", "--token=secret"}, {"enroll", "--token-prompt", "--token-file", path}, {"enroll"}} {
+		if Run(t.Context(), args) == nil {
+			t.Fatal("unsafe token accepted")
+		}
+	}
+}
+
+func TestSignedReplay(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0700))
+	path := filepath.Join(dir, "agent.yaml")
+	must(t, save(path, []byte("agent_mode: readonly\n")))
+	id := uuid.New()
+	guard := c.NewNonceGuard(50)
+	var pub ed25519.PublicKey
+	var calls []string
+	var received [][]byte
+	mode := "managed"
+	lease := c.DeploymentLease{RunID: uuid.New(), LeaseID: uuid.New(), DeploymentJobID: uuid.New(), BindingID: uuid.New(), AttemptNo: 1, LeaseExpiresAt: time.Now().Add(time.Minute)}
+	handler := recorder(func(w http.ResponseWriter, r *http.Request) {
+		method := filepath.Base(r.URL.Path)
+		calls = append(calls, method)
+		raw, _ := io.ReadAll(r.Body)
+		enc := json.NewEncoder(w)
+		if r.Method != "POST" || r.URL.Path != "/agent/v1/"+method {
+			t.Error("bad endpoint")
+		}
+		if method == "enroll" {
+			var req c.EnrollRequest
+			if json.Unmarshal(raw, &req) != nil || req.Token != "one-time" || len(req.Ed25519PublicKey) != 32 {
+				t.Error("bad enroll")
+			}
+			pub = req.Ed25519PublicKey
+			w.WriteHeader(201)
+			enc.Encode(c.EnrollResponse{AgentID: id, AgentMode: "readonly"})
+			return
+		}
+		msg := c.AgentRequest{Method: "POST", RequestURI: r.RequestURI, AgentID: r.Header.Get("X-Agent-ID"), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce"), Body: raw}
+		sig, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Signature"))
+		if msg.AgentID != id.String() || !c.VerifyAgentRequest(pub, msg, sig, time.Now(), guard) || bytes.Contains(raw, []byte("one-time")) {
+			t.Error("bad signature, nonce or body")
+		}
+		switch method {
+		case "heartbeat":
+			enc.Encode(c.HeartbeatResponse{AgentMode: mode})
+		case "receipts":
+			received = append(received, raw)
+			if len(received) == 1 {
+				w.WriteHeader(503)
+				return
+			}
+			enc.Encode(c.ActionResponse{Status: "accepted"})
+		case "poll":
+			enc.Encode(c.PollResponse{Lease: &lease})
+		default:
+			t.Error("unexpected request")
+		}
+	})
+	a := client{identity: identity{API: "https://agent.test"}, transport: handler}
+	must(t, a.enroll(t.Context(), dir, "edge", "one-time", []string{}))
+	if a.enroll(t.Context(), dir, "edge", "again", nil) == nil {
+		t.Fatal("re-enrollment")
+	}
+	key, err := readFile(filepath.Join(dir, "agent.key"), true)
+	must(t, err)
+	if !bytes.Equal(ed25519.PrivateKey(key).Public().(ed25519.PublicKey), pub) {
+		t.Fatal("identity mismatch")
+	}
+	must(t, a.run(t.Context(), dir, path, true))
+	must(t, save(path, []byte("agent_mode: managed\n")))
+	mode = "readonly"
+	must(t, a.run(t.Context(), dir, path, true))
+	mode = "managed"
+	must(t, directory(filepath.Join(dir, "receipts")))
+	file := filepath.Join(dir, "receipts", lease.RunID.String()+".json")
+	must(t, saveJSON(file, failure(lease, "crypto_verify", "INVALID_BUNDLE")))
+	if err = a.run(t.Context(), dir, path, true); err == nil {
+		t.Fatal("missing transmission error")
+	}
+	restarted := client{transport: a.transport}
+	must(t, restarted.run(context.Background(), dir, path, true))
+
+	if !slices.Equal(calls, []string{"enroll", "heartbeat", "heartbeat", "heartbeat", "receipts", "heartbeat", "receipts", "poll", "receipts"}) || len(received) != 3 || !bytes.Equal(received[0], received[1]) || !bytes.Equal(received[1], received[2]) {
+		t.Fatal(calls)
+	}
+	if _, err = os.Stat(file + ".ack"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type recorder http.HandlerFunc
+
+func (h recorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	r.RequestURI = r.URL.RequestURI()
+	h(w, r)
+	return w.Result(), nil
+}
+
+func testClient(t *testing.T, h recorder) client {
+	_, key, err := c.GenerateAgentKey()
+	must(t, err)
+	return client{identity: identity{API: "https://agent.test", EnrollResponse: c.EnrollResponse{AgentID: uuid.New()}}, key: key, transport: h}
+}
+
+func TestPermanentReceiptConflict(t *testing.T) {
+	dir := t.TempDir()
+	receipts := filepath.Join(dir, "receipts")
+	must(t, directory(receipts))
+	cfg := filepath.Join(dir, "agent.yaml")
+	must(t, save(cfg, []byte("agent_mode: managed\n")))
+	var leases []c.DeploymentLease
+	var paths []string
+	for range 4 {
+		l := c.DeploymentLease{RunID: uuid.New(), LeaseID: uuid.New(), DeploymentJobID: uuid.New(), BindingID: uuid.New(), AttemptNo: 1}
+		leases = append(leases, l)
+		path := filepath.Join(receipts, l.RunID.String()+".json")
+		paths = append(paths, path)
+		r := failure(l, "webserver_reload", "INTERRUPTED_VERIFY_MANUALLY")
+		if r.Status != "failed" || r.CommitStatus != "critical_unverified" {
+			t.Fatal(r)
+		}
+		must(t, saveJSON(path, r))
+	}
+	sent, polls := 0, 0
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch filepath.Base(r.URL.Path) {
+		case "heartbeat":
+			json.NewEncoder(w).Encode(c.HeartbeatResponse{AgentMode: "managed"})
+		case "receipts":
+			sent++
+			if sent <= 3 {
+				w.WriteHeader([]int{400, 404, 409}[sent-1])
+				return
+			}
+			json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+		case "poll":
+			polls++
+			json.NewEncoder(w).Encode(c.PollResponse{})
+		default:
+			t.Fatal(r.URL)
+		}
+	})
+	must(t, a.cycle(t.Context(), dir, cfg, true))
+	if sent != 4 || polls != 1 {
+		t.Fatal(sent, polls)
+	}
+	for i, path := range paths {
+		if _, err := os.Stat(path + ".ack"); err == nil {
+			continue
+		}
+		var saved c.ReceiptRequest
+		must(t, loadJSON(path+".stale", &saved))
+		if saved.RunID != leases[i].RunID {
+			t.Fatal(saved)
+		}
+		err := a.execute(t.Context(), config{}, cfg, receipts, c.HeartbeatResponse{}, nil, leases[i], uuid.Nil)
+		if err == nil || !strings.Contains(err.Error(), "reconciliation") {
+			t.Fatal(err)
+		}
+	}
+	must(t, a.cycle(t.Context(), dir, cfg, true))
+	if sent != 4 || polls != 2 {
+		t.Fatal(sent, polls)
+	}
+}
+
+func TestSignedLeaseAndBundle(t *testing.T) {
+	f := issue(t, "ECDSA_P256")
+	id := uuid.New()
+	path := filepath.Join(f.Dir, "pending/fullchain.pem")
+	chain, err := readFile(path, false)
+	must(t, err)
+	must(t, os.Remove(path))
+	authorized := false
+	gets := 0
+	var a client
+	a = testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		must(t, err)
+		sig, err := base64.StdEncoding.DecodeString(r.Header.Get("X-Signature"))
+		must(t, err)
+		msg := c.AgentRequest{Method: r.Method, RequestURI: r.RequestURI, Body: raw, AgentID: a.AgentID.String(), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce")}
+		if !c.VerifyAgentRequest(a.key.Public().(ed25519.PublicKey), msg, sig, time.Now(), c.NewNonceGuard(1)) {
+			t.Fatal("invalid signature")
+		}
+		switch r.URL.Path {
+		case "/agent/v1/poll":
+			w.Header().Set("X-Certificate-ID", id.String())
+			json.NewEncoder(w).Encode(c.PollResponse{Lease: &f.lease})
+		case "/agent/v1/verify-lease":
+			var req c.LeaseVerifyRequest
+			must(t, json.Unmarshal(raw, &req))
+			if req.LeaseID != f.lease.LeaseID || req.RunID != f.lease.RunID || req.AuthorizationRevision != 1 || req.DeploymentGeneration != 1 || req.AttemptNo != 1 {
+				t.Fatal(req)
+			}
+			json.NewEncoder(w).Encode(c.LeaseVerifyResponse{Authorized: authorized})
+		case "/agent/v1/certificates/" + id.String() + "/bundle":
+			gets++
+			if r.Method != "GET" || len(raw) > 0 {
+				t.Fatal("bad GET")
+			}
+			json.NewEncoder(w).Encode(c.AgentBundleResponse{CertificateID: id, CertPEM: string(chain), SerialNumber: "00:02", SHA256Fingerprint: f.lease.TargetFingerprint})
+		default:
+			t.Fatal(r.URL)
+		}
+	})
+	var poll pollResult
+	must(t, a.post(t.Context(), "poll", c.PollRequest{}, &poll))
+	if a.verifyLease(t.Context(), f.lease) {
+		t.Fatal("denied lease")
+	}
+	authorized = true
+	if !a.verifyLease(t.Context(), f.lease) {
+		t.Fatal("approved lease")
+	}
+	target := config{}.target(f.binding)
+	target.download = func() ([]byte, error) { return a.download(t.Context(), poll.certificateID, *poll.Lease) }
+	bad := f.lease
+	bad.TargetSerial = "3"
+	if target.ensureBundle(bad, f.roots) == nil {
+		t.Fatal("accepted wrong serial")
+	}
+	for range 2 {
+		must(t, target.ensureBundle(f.lease, f.roots))
+	}
+	if gets != 2 {
+		t.Fatal(gets)
+	}
+	if _, _, err = stage(f.binding, f.lease, f.roots); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCSRRetry(t *testing.T) {
+	b := binding{Dir: filepath.Join(t.TempDir(), "site"), Domain: host}
+	task := c.AgentCSRTask{OrderID: uuid.New(), BindingID: uuid.New(), Domain: host, SANs: []string{host}, KeyAlgorithm: "ECDSA_P256"}
+	var seen []byte
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/agent/v1/csr" || bytes.Contains(raw, []byte("PRIVATE KEY")) {
+			t.Fatal("invalid submission")
+		}
+		if seen == nil {
+			seen = raw
+			w.WriteHeader(503)
+			return
+		}
+		if !bytes.Equal(raw, seen) {
+			t.Fatal("order key changed")
+		}
+		json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+	})
+	if a.submitCSR(t.Context(), b, task) == nil {
+		t.Fatal("503 ignored")
+	}
+	must(t, a.submitCSR(t.Context(), b, task))
+	info, err := os.Stat(filepath.Join(b.Dir, "pending/privkey.pem"))
+	must(t, err)
+	if info.Mode().Perm() != 0600 {
+		t.Fatal(info.Mode())
+	}
+	task.SANs = append(task.SANs, "extra.example.com")
+	if a.submitCSR(t.Context(), b, task) == nil {
+		t.Fatal("scope mismatch")
+	}
+}
+
+func TestDefaultStateDir(t *testing.T) {
+	if defaultStateDir != "/var/lib/spug-agent" {
+		t.Fatalf("defaultStateDir = %q, want /var/lib/spug-agent", defaultStateDir)
+	}
+}
+
+func TestConsecutiveRenewalsAndRollbackProtection(t *testing.T) {
+	stateDir := t.TempDir()
+	must(t, os.Chmod(stateDir, 0700))
+	receiptsDir := filepath.Join(stateDir, "receipts")
+	must(t, directory(receiptsDir))
+
+	siteDir := filepath.Join(t.TempDir(), "site")
+	bindingID := uuid.New()
+	cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+	cfgBody := fmt.Sprintf(`agent_mode: managed
+bindings:
+  %s:
+    domain: %s
+    target_type: nginx
+    site_dir: %s
+    authorization_revision: 1
+    deployment_generation: 1
+    verify_topology: lb_anycast
+    allow_greenfield: true
+`, bindingID, host, siteDir)
+	must(t, save(cfgPath, []byte(cfgBody)))
+	cfg, err := readConfig(cfgPath)
+	must(t, err)
+
+	// Create a test CA and local key via generateCSR.
+	csr, err := generateCSR(siteDir, host, nil, "ECDSA_P256")
+	must(t, err)
+	block, _ := pem.Decode(csr)
+	csrParsed, err := x509.ParseCertificateRequest(block.Bytes)
+	must(t, err)
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, err)
+	caTmpl := &x509.Certificate{
+		Subject:               pkix.Name{CommonName: "test CA"},
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	must(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	must(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+
+	bundles := map[uuid.UUID]c.AgentBundleResponse{}
+	issueNext := func(serialNum int64) (uuid.UUID, c.DeploymentLease) {
+		certID := uuid.New()
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serialNum),
+			NotBefore:    caTmpl.NotBefore,
+			NotAfter:     caTmpl.NotAfter,
+			DNSNames:     csrParsed.DNSNames,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		der, e := x509.CreateCertificate(rand.Reader, tmpl, caCert, csrParsed.PublicKey, caKey)
+		must(t, e)
+		leafCert, e := x509.ParseCertificate(der)
+		must(t, e)
+		pin := sha256.Sum256(der)
+		fp := fmt.Sprintf("%x", pin)
+		ser := serial(leafCert)
+		certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		bundles[certID] = c.AgentBundleResponse{
+			CertificateID:     certID,
+			SerialNumber:      ser,
+			SHA256Fingerprint: fp,
+			CertPEM:           certPEM,
+		}
+		lease := c.DeploymentLease{
+			RunID:                 uuid.New(),
+			DeploymentJobID:       uuid.New(),
+			BindingID:             bindingID,
+			AttemptNo:             1,
+			LeaseID:               uuid.New(),
+			LeaseExpiresAt:        time.Now().Add(time.Minute),
+			AuthorizationRevision: 1,
+			DeploymentGeneration:  serialNum - 1, // serial 2->gen 1, 3->gen 2, 4->gen 3
+			TargetSerial:          ser,
+			TargetFingerprint:     fp,
+		}
+		return certID, lease
+	}
+
+	var receipts []c.ReceiptRequest
+	makeClient := func() client {
+		a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/agent/v1/heartbeat":
+				json.NewEncoder(w).Encode(c.HeartbeatResponse{AgentMode: "managed"})
+			case r.URL.Path == "/agent/v1/verify-lease":
+				json.NewEncoder(w).Encode(c.LeaseVerifyResponse{Authorized: true})
+			case r.URL.Path == "/agent/v1/receipts":
+				var rec c.ReceiptRequest
+				must(t, json.NewDecoder(r.Body).Decode(&rec))
+				receipts = append(receipts, rec)
+				json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+			case strings.HasPrefix(r.URL.Path, "/agent/v1/certificates/"):
+				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/agent/v1/certificates/"), "/")
+				cid, e := uuid.Parse(parts[0])
+				must(t, e)
+				json.NewEncoder(w).Encode(bundles[cid])
+			default:
+				t.Fatalf("unexpected agent API request: %s", r.URL.Path)
+			}
+		})
+		a.checkAdmin = func(string) bool { return true }
+		a.roots = roots
+		a.makeTarget = func(cfg config, b binding) target {
+			tgt := cfg.target(b)
+			m := new(fake)
+			tgt.runner = m
+			tgt.verifier = m
+			return tgt
+		}
+		return a
+	}
+
+	hb := c.HeartbeatResponse{AgentMode: "managed"}
+	caps := []string{"nginx"}
+
+	// Generation 1 (greenfield initial) -> Generation 2 (renewal #1) -> restart -> Generation 3 (renewal #2).
+	a := makeClient()
+	cert1, lease1 := issueNext(2)
+	must(t, a.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, lease1, cert1))
+
+	cert2, lease2 := issueNext(3)
+	must(t, a.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, lease2, cert2))
+
+	// Simulate daemon restart with a brand-new client reading persisted generations.json.
+	restarted := makeClient()
+	cert3, lease3 := issueNext(4)
+	must(t, restarted.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, lease3, cert3))
+
+	if len(receipts) != 3 {
+		t.Fatalf("expected 3 receipts, got %d", len(receipts))
+	}
+	for i, rec := range receipts {
+		if rec.Status != "verified" || rec.DeploymentGeneration != int64(i+1) {
+			t.Fatalf("receipt %d unexpected: %+v", i, rec)
+		}
+	}
+
+	// Verify persisted watermark survives restart.
+	gens, err := loadGenerations(receiptsDir)
+	must(t, err)
+	if gens[bindingID].AppliedGeneration != 3 {
+		t.Fatalf("applied generation = %d, want 3", gens[bindingID].AppliedGeneration)
+	}
+
+	// Generation downgrade (gen 2 < 3) must be rejected after restart!
+	downgrade := lease2
+	downgrade.RunID = uuid.New()
+	downgrade.LeaseID = uuid.New()
+	if err := restarted.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, downgrade, cert2); err == nil {
+		t.Fatal("expected generation downgrade (2 < 3) to be rejected")
+	}
+
+	// Generation downgrade to gen 1 must also be rejected!
+	downgrade1 := lease1
+	downgrade1.RunID = uuid.New()
+	downgrade1.LeaseID = uuid.New()
+	if err := restarted.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, downgrade1, cert1); err == nil {
+		t.Fatal("expected generation downgrade (1 < 3) to be rejected")
+	}
+
+	// Authorization revision mismatch must STILL be strictly rejected even with higher generation!
+	badRev := lease3
+	badRev.RunID = uuid.New()
+	badRev.LeaseID = uuid.New()
+	badRev.DeploymentGeneration = 4
+	badRev.AuthorizationRevision = 2
+	if err := restarted.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, badRev, cert3); err == nil {
+		t.Fatal("expected authorization_revision mismatch to be rejected")
+	}
+
+	// Lease below configured minimum b.Generation in agent.yaml must also be rejected on fresh state.
+	freshReceipts := filepath.Join(t.TempDir(), "receipts")
+	must(t, directory(freshReceipts))
+	highCfg := cfg
+	bHigh := cfg.Bindings[bindingID]
+	bHigh.Generation = 5
+	highCfg.Bindings = map[uuid.UUID]binding{bindingID: bHigh}
+	belowCfg := lease3
+	belowCfg.RunID = uuid.New()
+	belowCfg.DeploymentGeneration = 4
+	if err := restarted.execute(t.Context(), highCfg, cfgPath, freshReceipts, hb, caps, belowCfg, cert3); err == nil {
+		t.Fatal("expected lease below configured deployment_generation to be rejected")
+	}
+}

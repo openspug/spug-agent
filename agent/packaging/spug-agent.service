@@ -1,0 +1,27 @@
+[Unit]
+Description=Spug SSL Agent
+Documentation=https://ssl.spug.dev/agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spug-agent
+Group=spug-agent
+ExecStart=/usr/local/bin/spug-agent run --config /etc/spug/agent.yaml --state-dir /var/lib/spug-agent
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0027
+ReadWritePaths=/var/lib/spug-agent /etc/ssl/spug
+
+[Install]
+WantedBy=multi-user.target
