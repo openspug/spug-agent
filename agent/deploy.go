@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"os"
@@ -28,34 +29,56 @@ func link(dir, name, dest string) error {
 	return nil
 }
 
-func baseline(dir, name string) (string, *x509.Certificate, error) {
-	dest, err := os.Readlink(filepath.Join(dir, name))
+func (b binding) baseline(name string) (string, *x509.Certificate, error) {
+	dest, err := os.Readlink(filepath.Join(b.Dir, name))
 	if err != nil || filepath.Dir(dest) != "releases" || filepath.Clean(dest) != dest || strings.HasPrefix(filepath.Base(dest), ".") {
 		return "", nil, invalidConfig
 	}
-	info, err := os.Lstat(filepath.Join(dir, dest))
-	if err != nil || !info.IsDir() {
+	release := filepath.Join(b.Dir, dest)
+	for _, dir := range []string{b.Dir, filepath.Join(b.Dir, "releases"), release} {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return "", nil, invalidConfig
+		}
+	}
+	chain, err := readFile(filepath.Join(release, "fullchain.pem"), false)
+	if err != nil {
+		return "", nil, err
+	}
+	key, err := readFile(filepath.Join(release, "privkey.pem"), true)
+	if err != nil {
+		return "", nil, err
+	}
+	pair, err := tls.X509KeyPair(chain, key)
+	if err != nil || pair.Leaf == nil || pair.Leaf.VerifyHostname(b.hostname()) != nil ||
+		time.Now().Before(pair.Leaf.NotBefore) || !time.Now().Before(pair.Leaf.NotAfter) {
 		return "", nil, invalidConfig
 	}
-	cert, err := leaf(filepath.Join(dir, dest, "fullchain.pem"))
-	return dest, cert, err
+	if b.Target == "haproxy" {
+		pem, err := readFile(filepath.Join(release, "combined.pem"), true)
+		if err != nil {
+			return "", nil, err
+		}
+		combined, err := tls.X509KeyPair(pem, pem)
+		if err != nil || !pair.Leaf.Equal(combined.Leaf) {
+			return "", nil, invalidConfig
+		}
+	}
+	return dest, pair.Leaf, nil
 }
 
 // greenfieldState reports whether a site directory is eligible for safe first-time
 // certificate initialization without an existing TLS certificate.
 // Existing directories containing a certificate are NEVER treated as greenfield.
 func greenfieldState(dir string, allowGreenfield bool) (string, bool) {
+	if !allowGreenfield {
+		return "", false
+	}
 	dest, err := os.Readlink(filepath.Join(dir, "current"))
 	if err != nil {
-		if os.IsNotExist(err) && allowGreenfield {
-			return "", true
-		}
-		return "", false
+		return "", os.IsNotExist(err)
 	}
-	if filepath.Dir(dest) != "releases" || filepath.Clean(dest) != dest || strings.HasPrefix(filepath.Base(dest), ".") {
-		return "", false
-	}
-	if !allowGreenfield && dest != filepath.Join("releases", "init") {
+	if dest != filepath.Join("releases", "init") {
 		return "", false
 	}
 	targetDir := filepath.Join(dir, dest)
@@ -63,7 +86,7 @@ func greenfieldState(dir string, allowGreenfield bool) (string, bool) {
 	if err != nil || !info.IsDir() {
 		return "", false
 	}
-	if _, err := os.Lstat(filepath.Join(targetDir, "fullchain.pem")); !os.IsNotExist(err) {
+	if entries, err := os.ReadDir(targetDir); err != nil || len(entries) != 0 {
 		return "", false
 	}
 	return dest, true
@@ -79,6 +102,7 @@ func (t target) restoreGreenfield(old string, r *c.ReceiptRequest) {
 	}
 	r.SymlinkRestored = &restored
 	if !restored {
+		r.Status = "rollback_failed"
 		r.CommitStatus = "critical_unverified"
 	}
 }
@@ -134,9 +158,9 @@ func (t target) deploy(ctx context.Context, l c.DeploymentLease, roots *x509.Cer
 	if err != nil {
 		return failure(l, "crypto_verify", "INVALID_BUNDLE")
 	}
-	old, cert, err := baseline(t.Dir, "current")
+	old, cert, err := t.baseline("current")
 	greenfield := false
-	if err != nil || cert.VerifyHostname(t.hostname()) != nil {
+	if err != nil {
 		if initOld, ok := greenfieldState(t.Dir, t.AllowGreenfield); ok {
 			greenfield = true
 			old = initOld
@@ -164,6 +188,10 @@ func (t target) deploy(ctx context.Context, l c.DeploymentLease, roots *x509.Cer
 		_ = checkpoint("rollback") // Never delay restoration on a journal failure.
 		if greenfield {
 			t.restoreGreenfield(old, &r)
+			if reload {
+				// No previous TLS release exists to reload or verify.
+				r.Status, r.CommitStatus, r.ReloadRestored = "rollback_failed", "critical_unverified", new(false)
+			}
 			return r
 		}
 		t.restore(ctx, old, cert, reload, &r)
@@ -217,8 +245,8 @@ func (t target) rollback(ctx context.Context) error {
 		return err
 	}
 	defer lock.Close()
-	old, cert, err := baseline(t.Dir, "previous")
-	if err != nil || cert.VerifyHostname(t.hostname()) != nil {
+	old, cert, err := t.baseline("previous")
+	if err != nil {
 		return errors.New("no valid previous release")
 	}
 	if err = link(t.Dir, "current", old); err != nil {

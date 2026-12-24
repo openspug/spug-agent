@@ -18,6 +18,7 @@ type initBindingOptions struct {
 	SiteID        string
 	BindingID     string
 	Domain        string
+	ServerName    string
 	Sans          string
 	Target        string
 	SiteDir       string
@@ -101,7 +102,7 @@ func initBinding(opts initBindingOptions) (initBindingResult, error) {
 	}
 	id, err := uuid.Parse(rawID)
 	if err != nil || id == uuid.Nil {
-		return initBindingResult{}, errors.New("valid --site-id (UUID) is required")
+		return initBindingResult{}, errors.New("valid --binding-id (UUID) is required")
 	}
 	domain, err := c.NormalizeDomain(strings.TrimSpace(opts.Domain))
 	if err != nil {
@@ -177,6 +178,7 @@ func initBinding(opts initBindingOptions) (initBindingResult, error) {
 
 	b := binding{
 		Domain:          domain,
+		ServerName:      strings.TrimSpace(opts.ServerName),
 		Sans:            sans,
 		Target:          targetType,
 		Dir:             siteDir,
@@ -194,7 +196,13 @@ func initBinding(opts initBindingOptions) (initBindingResult, error) {
 		return initBindingResult{}, err
 	}
 
-	// Initialize certificate directories: <siteDir>/{releases,pending} and current -> releases/init if absent.
+	// An existing HTTPS site must have a rollback release before entering managed mode.
+	if _, empty := greenfieldState(siteDir, opts.Greenfield); !empty {
+		if _, _, err = cfg.Bindings[id].baseline("current"); err != nil {
+			return initBindingResult{}, errors.New("existing HTTPS requires a valid current certificate and private key for rollback; use --greenfield only for a new HTTP site")
+		}
+	}
+	// Only an explicitly new site may start with an empty release.
 	releasesDir := filepath.Join(siteDir, "releases")
 	pendingDir := filepath.Join(siteDir, "pending")
 	initDir := filepath.Join(releasesDir, "init")
@@ -204,9 +212,12 @@ func initBinding(opts initBindingOptions) (initBindingResult, error) {
 		}
 	}
 	createdInit := false
-	if _, statErr := os.Lstat(filepath.Join(siteDir, "current")); os.IsNotExist(statErr) {
+	if _, statErr := os.Lstat(filepath.Join(siteDir, "current")); os.IsNotExist(statErr) && opts.Greenfield {
 		if err = directory(initDir); err != nil {
 			return initBindingResult{}, err
+		}
+		if entries, err := os.ReadDir(initDir); err != nil || len(entries) > 0 {
+			return initBindingResult{}, errors.New("greenfield initialization requires an empty releases/init")
 		}
 		if err = link(siteDir, "current", filepath.Join("releases", "init")); err != nil {
 			return initBindingResult{}, err

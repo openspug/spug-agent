@@ -362,8 +362,9 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 		return err
 	}
 	expectedMinGen := b.Generation
-	if st, ok := gens[l.BindingID]; ok && st.AppliedGeneration > expectedMinGen {
-		expectedMinGen = st.AppliedGeneration
+	if st, ok := gens[l.BindingID]; ok {
+		expectedMinGen = max(expectedMinGen, st.AppliedGeneration)
+		b.AllowGreenfield = false
 	}
 	if !a.isAdminPath(path) || !bound || cfg.Mode != "managed" || hb.AgentMode != "managed" || l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen || !c.SupportsTarget(version, b.Target, caps) || !time.Now().Before(l.LeaseExpiresAt) {
 		return errors.New("unauthorized, unsupported or expired lease")

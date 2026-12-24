@@ -59,6 +59,9 @@ func issue(t *testing.T, algo string) fixture {
 		return sha256.Sum256(data)
 	}
 	oldPin := writeCert("releases/old", 1)
+	key, err := readFile(filepath.Join(dir, "pending", "privkey.pem"), true)
+	must(t, err)
+	must(t, save(filepath.Join(dir, "releases/old/privkey.pem"), key))
 	newPin := writeCert("pending", 2)
 	must(t, link(dir, "current", "releases/old"))
 	l := c.DeploymentLease{RunID: uuid.New(), BindingID: uuid.New(), LeaseID: uuid.New(), DeploymentJobID: uuid.New(), AttemptNo: 1, LeaseExpiresAt: time.Now().Add(time.Minute), DeploymentGeneration: 1, AuthorizationRevision: 1, TargetSerial: "02", TargetFingerprint: fmt.Sprintf("%x", newPin)}
@@ -109,6 +112,17 @@ func TestAdapters(t *testing.T) {
 			}
 			f := issue(t, algo)
 			f.Target = tc.name
+			if tc.name == "haproxy" {
+				if _, _, err := f.baseline("current"); err == nil {
+					t.Fatal("HAProxy rollback requires a valid combined PEM")
+				}
+				dir := filepath.Join(f.Dir, "releases/old")
+				chain, err := readFile(filepath.Join(dir, "fullchain.pem"), false)
+				must(t, err)
+				key, err := readFile(filepath.Join(dir, "privkey.pem"), true)
+				must(t, err)
+				must(t, save(filepath.Join(dir, "combined.pem"), append(chain, key...)))
+			}
 			f.Hook = "java"
 			m := new(fake)
 			target, r := f.execute(t, m)
@@ -321,6 +335,10 @@ func TestGreenfieldDeployAndBaselineSafety(t *testing.T) {
 		must(t, os.Remove(filepath.Join(f.Dir, "current")))
 		must(t, directory(filepath.Join(f.Dir, "releases", "init")))
 		must(t, link(f.Dir, "current", filepath.Join("releases", "init")))
+		if _, ok := greenfieldState(f.Dir, false); ok {
+			t.Fatal("empty releases/init must not authorize greenfield deployments")
+		}
+		f.AllowGreenfield = true
 		// Simulate config_test failure on greenfield deploy: must restore current -> releases/init without panic.
 		mFail := &fake{fail: []int{1}}
 		_, rFail := f.execute(t, mFail)
@@ -340,6 +358,26 @@ func TestGreenfieldDeployAndBaselineSafety(t *testing.T) {
 		}
 	})
 
+	t.Run("new_site_reload_unverified", func(t *testing.T) {
+		f := issue(t, "ECDSA_P256")
+		must(t, os.Remove(filepath.Join(f.Dir, "current")))
+		f.AllowGreenfield = true
+		_, r := f.execute(t, &fake{failVerify: []int{1}})
+		if r.Status != "rollback_failed" || r.CommitStatus != "critical_unverified" || r.ReloadRestored == nil || *r.ReloadRestored {
+			t.Fatalf("missing release cannot be restored: %+v", r)
+		}
+	})
+
+	t.Run("missing_rollback_key", func(t *testing.T) {
+		f := issue(t, "ECDSA_P256")
+		must(t, os.Remove(filepath.Join(f.Dir, "releases/old/privkey.pem")))
+		m := new(fake)
+		_, r := f.execute(t, m)
+		if r.ErrorCode == nil || *r.ErrorCode != "BASELINE_REQUIRED" || len(m.calls) != 0 {
+			t.Fatalf("incomplete rollback baseline accepted: %+v", r)
+		}
+	})
+
 	t.Run("rejects_corrupt_existing_cert_even_when_greenfield_true", func(t *testing.T) {
 		f := issue(t, "ECDSA_P256")
 		f.AllowGreenfield = true
@@ -356,7 +394,7 @@ func TestInitBinding(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "etc", "agent.yaml")
 	siteDir1 := filepath.Join(tmp, "certs", "alpha.example.com")
-	siteDir2 := filepath.Join(tmp, "certs", "beta.example.com")
+	siteDir2 := issue(t, "ECDSA_P256").Dir
 	id1 := uuid.New()
 	id2 := uuid.New()
 
@@ -376,17 +414,22 @@ func TestInitBinding(t *testing.T) {
 	if _, statErr := os.Stat(cfgPath); !os.IsNotExist(statErr) {
 		t.Fatal("config should not exist before --yes")
 	}
+	if _, err := initBinding(initBindingOptions{BindingID: id1.String(), Domain: "alpha.example.com", ConfigPath: cfgPath,
+		SiteDir: siteDir1, AuthRevision: 2, DeploymentGen: 1, Yes: true}); err == nil {
+		t.Fatal("missing rollback baseline accepted without --greenfield")
+	}
 
 	// Pre-create a readonly config with discover enabled to verify merge preservation.
 	must(t, os.MkdirAll(filepath.Dir(cfgPath), 0755))
 	must(t, savePublicFile(cfgPath, []byte("agent_mode: readonly\ndiscover_unmanaged_enabled: true\n"), 0644))
 
-	// First binding initialization.
+	// First binding initialization uses the real SNI, even on a wildcard-only site.
 	must(t, Run(t.Context(), []string{
 		"init-binding",
 		"--config", cfgPath,
-		"--site-id", id1.String(),
-		"--domain", "alpha.example.com",
+		"--binding-id", id1.String(),
+		"--domain", "*.example.com",
+		"--server-name", "alpha.example.com",
 		"--target", "nginx",
 		"--site-dir", siteDir1,
 		"--auth-revision", "1",
@@ -409,16 +452,12 @@ func TestInitBinding(t *testing.T) {
 		t.Fatalf("missing releases/init: %v", err)
 	}
 
-	// Pre-populate an existing baseline symlink for site 2 and verify init-binding does NOT overwrite it.
-	must(t, directory(filepath.Join(siteDir2, "releases", "baseline")))
-	must(t, link(siteDir2, "current", filepath.Join("releases", "baseline")))
-
 	// Second binding initialization merges with first without losing site 1 or discover flag.
 	must(t, Run(t.Context(), []string{
 		"init-binding",
 		"--config", cfgPath,
-		"--site-id", id2.String(),
-		"--domain", "beta.example.com",
+		"--binding-id", id2.String(),
+		"--domain", host,
 		"--target", "apache",
 		"--site-dir", siteDir2,
 		"--auth-revision", "2",
@@ -431,7 +470,7 @@ func TestInitBinding(t *testing.T) {
 	if cfg.Mode != "managed" || !cfg.Discover || len(cfg.Bindings) != 2 {
 		t.Fatalf("merged config unexpected: %+v", cfg)
 	}
-	if !cfg.Bindings[id1].AllowGreenfield || cfg.Bindings[id1].Domain != "alpha.example.com" {
+	if !cfg.Bindings[id1].AllowGreenfield || cfg.Bindings[id1].Domain != "*.example.com" || cfg.Bindings[id1].hostname() != "alpha.example.com" {
 		t.Fatalf("site 1 lost on merge: %+v", cfg.Bindings[id1])
 	}
 	if cfg.Bindings[id2].AllowGreenfield || cfg.Bindings[id2].Target != "apache" || cfg.Bindings[id2].Revision != 2 || cfg.Bindings[id2].Generation != 3 {
@@ -439,7 +478,7 @@ func TestInitBinding(t *testing.T) {
 	}
 	cur2, err := os.Readlink(filepath.Join(siteDir2, "current"))
 	must(t, err)
-	if cur2 != filepath.Join("releases", "baseline") {
+	if cur2 != filepath.Join("releases", "old") {
 		t.Fatalf("existing baseline symlink was overwritten: %s", cur2)
 	}
 
@@ -448,7 +487,7 @@ func TestInitBinding(t *testing.T) {
 		"init-binding",
 		"--config", cfgPath,
 		"--site-id", uuid.New().String(),
-		"--domain", "alpha.example.com",
+		"--domain", "*.example.com",
 		"--target", "nginx",
 		"--site-dir", filepath.Join(tmp, "certs", "alpha-dup"),
 		"--yes",

@@ -1,6 +1,6 @@
 # spug-agent
 
-Open-source, non-root Linux TLS certificate deployment agent for [Spug SSL](https://ssl.spug.dev) (`v1.4.2`, Apache-2.0).
+Open-source, non-root Linux TLS certificate deployment agent for [Spug SSL](https://ssl.spug.dev) (`v1.4.3`, Apache-2.0).
 
 开源非 root Linux 证书自动部署与续签 Agent（Apache-2.0），专为 [Spug SSL](https://ssl.spug.dev) 设计：私钥永不离开服务器、零远程代码执行（Zero RCE）、默认只读、原子软链切换与三态回滚验真。
 
@@ -35,7 +35,7 @@ sudo install -m 0755 "$file" /usr/local/bin/spug-agent
 
 ## Build from Source
 
-Requires Go 1.26+.
+Requires Go 1.26.12 or later.
 
 ```sh
 # Local build
@@ -82,7 +82,7 @@ make release
 | `spug-agent preflight [--config /etc/spug/agent.yaml]` | Validate local configuration, permissions, hook count, and capabilities. |
 | `spug-agent discover [--scan-dir <dir>]` | Read-only scan of TLS server configs and Certbot / `acme.sh` timer conflicts. |
 | `spug-agent enroll --api <https-origin> --name <host> --state-dir /var/lib/spug-agent --token-prompt` | One-time read-only enrollment using a hidden stdin prompt (or `--token-file <0600-path>`). Never pass tokens as CLI flags. |
-| `sudo spug-agent init-binding --site-id <uuid> --domain <domain> --target <target> [--greenfield] --yes` | Safely initialize `/etc/ssl/spug/<domain>/{releases,pending,current}` and atomically merge a binding into `/etc/spug/agent.yaml`. |
+| `sudo spug-agent init-binding --binding-id <uuid> --domain <domain> --target <target> [--greenfield] --yes` | Safely initialize `/etc/ssl/spug/<domain>/{releases,pending,current}` and atomically merge a binding into `/etc/spug/agent.yaml`. |
 | `spug-agent run [--config /etc/spug/agent.yaml] [--state-dir /var/lib/spug-agent] [--once]` | Run the non-root Linux agent loop (heartbeat, optional discovery, receipt replay, long-poll, CSR & deployment execution). |
 | `spug-agent rollback <domain>` | Manually restore the `previous` release symlink, run config check + reload, and verify the live local handshake. |
 | `spug-agent csr <domain> [--key-algo ECDSA_P256\|RSA_2048] [--sans a.example.com,b.example.com]` | Generate a local `0600` private key under the site's `pending/` directory and print only the public PEM CSR to stdout. |
@@ -105,18 +105,25 @@ sudo -u spug-agent /usr/local/bin/spug-agent enroll \
 # 3. Start the hardened systemd service
 sudo systemctl enable --now spug-agent
 
-# 4. Initialize a managed site binding after resolving conflicts & authorizing in Console
-sudo spug-agent init-binding \
-  --site-id 81a415ff-63d7-43dc-a7f4-ef96bb888899 \
+# 4. Copy the approved command for this server from the console.
+# The binding UUID and revisions must match this host's current authorization.
+sudo /usr/local/bin/spug-agent init-binding \
+  --binding-id "$BINDING_ID" \
   --domain edge.example.com \
+  --sans www.example.com \
   --target nginx \
-  --auth-revision 1 \
-  --deployment-gen 1 \
-  --greenfield \
+  --auth-revision "$AUTH_REVISION" \
+  --deployment-gen "$DEPLOYMENT_GENERATION" \
   --yes
 ```
 
 ---
+
+## First deployment
+
+For an existing TLS service, prepare a rollback baseline before enabling management. Under the approved site directory, place the valid certificate chain and matching private key in `releases/backup/fullchain.pem` and `releases/backup/privkey.pem`. Make the files readable by the agent and set the key to mode `0600`. HAProxy also needs `combined.pem` at mode `0600`. Link `current` to `releases/backup` using a relative symlink. Confirm the service uses these paths. Reserve `--greenfield` for a new site without an existing certificate.
+
+Use `--server-name` for a real host covered by a wildcard and `--port` for the approved service port. Verify the public endpoint after the first deployment.
 
 ## Documentation & License
 

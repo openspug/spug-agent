@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const version = "1.4.2"
+const version = "1.4.3"
 const defaultConfig = "/etc/spug/agent.yaml"
 const defaultStateDir = "/var/lib/spug-agent"
 

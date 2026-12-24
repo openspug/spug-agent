@@ -56,9 +56,10 @@ func Run(ctx context.Context, args []string) error {
 		flags.StringVar(&file, "token-file", "", "0600 file")
 		flags.BoolVar(&prompt, "token-prompt", false, "read stdin")
 	case "init-binding":
-		flags.StringVar(&initOpts.SiteID, "site-id", "", "binding or site UUID")
-		flags.StringVar(&initOpts.BindingID, "binding-id", "", "optional binding UUID override")
+		flags.StringVar(&initOpts.SiteID, "site-id", "", "legacy alias for --binding-id")
+		flags.StringVar(&initOpts.BindingID, "binding-id", "", "authorized binding UUID for this host")
 		flags.StringVar(&initOpts.Domain, "domain", "", "site domain")
+		flags.StringVar(&initOpts.ServerName, "server-name", "", "authorized TLS name for live verification")
 		flags.StringVar(&initOpts.Sans, "sans", "", "optional comma-separated SANs")
 		flags.StringVar(&initOpts.Target, "target", "nginx", "service target type")
 		flags.StringVar(&initOpts.SiteDir, "site-dir", "", "optional site certificate directory")
