@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,11 +32,15 @@ type identity struct {
 }
 type client struct {
 	identity
-	key        ed25519.PrivateKey
-	transport  http.RoundTripper
-	checkAdmin func(string) bool
-	makeTarget func(config, binding) target
-	roots      *x509.CertPool
+	key                          ed25519.PrivateKey
+	transport                    http.RoundTripper
+	checkAdmin                   func(string) bool
+	makeTarget                   func(config, binding) target
+	roots                        *x509.CertPool
+	lastHeartbeat                c.HeartbeatResponse
+	nextHeartbeat, nextDiscovery time.Time
+	readonly                     bool
+	scanRoot                     string
 }
 
 type generationWatermark struct {
@@ -90,6 +96,34 @@ type apiStatus int
 
 func (s apiStatus) Error() string { return fmt.Sprintf("agent API HTTP %d", s) }
 
+type throttled struct{ after time.Duration }
+
+func (e throttled) Error() string { return "agent API HTTP 429: rate limited" }
+
+func retryAfter(value string, now time.Time) time.Duration {
+	const bound = 5 * time.Minute
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return min(time.Duration(seconds)*time.Second, bound)
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return min(max(at.Sub(now), 0), bound)
+	}
+	return 0
+}
+
+// Delay the next cycle rather than replaying a request that may carry a lease or a one-time token.
+func cycleDelay(readonly bool, err error, consecutive int) time.Duration {
+	delay := time.Second
+	if limit, ok := err.(throttled); ok {
+		delay = max(limit.after, 10*time.Second<<min(consecutive, 3))
+	} else if err != nil {
+		delay = 10 * time.Second
+	} else if readonly {
+		delay = 30 * time.Second
+	}
+	return delay + rand.N(delay/5)
+}
+
 type pollResult struct {
 	c.PollResponse
 	certificateID uuid.UUID
@@ -132,6 +166,9 @@ func (a client) request(ctx context.Context, verb, method string, in, out any) e
 		return errors.New("agent API unavailable")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return throttled{retryAfter(resp.Header.Get("Retry-After"), time.Now())}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return apiStatus(resp.StatusCode)
 	}
@@ -286,23 +323,35 @@ func (a client) replay(ctx context.Context, dir string) error {
 	return nil
 }
 
-func (a client) cycle(ctx context.Context, dir, path string, once bool) error {
+func (a *client) cycle(ctx context.Context, dir, path string, once bool) error {
 	cfg, err := readConfig(path)
 	if err != nil {
 		return err
 	}
 	caps := capabilities(cfg)
-	hb, err := a.heartbeat(ctx, caps)
-	if err != nil {
-		return err
-	}
-	if cfg.Discover {
-		var result c.ActionResponse
-		if err = a.post(ctx, "discovery", c.DiscoveryRequest{Sites: scanSites("", cfg).Sites}, &result); err != nil {
+	if once || !time.Now().Before(a.nextHeartbeat) || a.readonly && cfg.Mode == "managed" {
+		hb, err := a.heartbeat(ctx, caps)
+		if err != nil {
 			return err
 		}
+		if hb != a.lastHeartbeat {
+			a.nextDiscovery = time.Time{}
+		}
+		a.lastHeartbeat = hb
+		a.nextHeartbeat = time.Now().Add(30 * time.Second)
 	}
-	if cfg.Mode == "readonly" || hb.AgentMode == "readonly" {
+	hb := a.lastHeartbeat
+	a.readonly = cfg.Mode == "readonly" || hb.AgentMode == "readonly"
+	if !cfg.Discover {
+		a.nextDiscovery = time.Time{}
+	} else if once || !time.Now().Before(a.nextDiscovery) {
+		var result c.ActionResponse
+		if err = a.post(ctx, "discovery", c.DiscoveryRequest{Sites: scanSites(a.scanRoot, cfg).Sites}, &result); err != nil {
+			return err
+		}
+		a.nextDiscovery = time.Now().Add(5 * time.Minute)
+	}
+	if a.readonly {
 		return nil
 	}
 	receipts := filepath.Join(dir, "receipts")
@@ -335,8 +384,13 @@ func (a client) cycle(ctx context.Context, dir, path string, once bool) error {
 		if !a.isAdminPath(path) || hb.AgentMode != "managed" || os.Geteuid() == 0 {
 			return invalidConfig
 		}
-		if err = a.submitCSR(ctx, b, task); err != nil && first == nil {
-			first = err
+		if err = a.submitCSR(ctx, b, task); err != nil {
+			if _, limited := err.(throttled); limited {
+				return err
+			}
+			if first == nil {
+				first = err
+			}
 		}
 	}
 	return first
@@ -369,20 +423,32 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 	if !a.isAdminPath(path) || !bound || cfg.Mode != "managed" || hb.AgentMode != "managed" || l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen || !c.SupportsTarget(version, b.Target, caps) || !time.Now().Before(l.LeaseExpiresAt) {
 		return errors.New("unauthorized, unsupported or expired lease")
 	}
+	var requestErr error
 	approved := func() bool {
 		latest, e := a.heartbeat(ctx, caps)
+		requestErr = e
 		current, ce := readConfig(path)
 		if !a.isAdminPath(path) || e != nil || ce != nil || latest != hb || !reflect.DeepEqual(cfg, current) {
 			return false
 		}
-		return a.verifyLease(ctx, l)
+		var authorized bool
+		authorized, requestErr = a.verifyLease(ctx, l)
+		return authorized
 	}
 	// A crash after the switch must never cause a second reload. Replace this
 	// conservative marker atomically with the final evidence before transmission.
 	checkpoint := func(stage string) error { return saveJSON(file, failure(l, stage, "INTERRUPTED_VERIFY_MANUALLY")) }
 	t := a.targetFor(cfg, b)
-	t.download = func() ([]byte, error) { return a.download(ctx, certID, l) }
+	t.download = func() ([]byte, error) {
+		data, err := a.download(ctx, certID, l)
+		requestErr = err
+		return data, err
+	}
 	r = t.deploy(ctx, l, a.roots, approved, checkpoint)
+	_, limited := requestErr.(throttled)
+	if limited {
+		r.ErrorCode = new("AGENT_RATE_LIMITED")
+	}
 	if r.Status == "verified" || r.Status == "awaiting_external_verify" {
 		if err := saveGeneration(receipts, l.BindingID, l.AuthorizationRevision, l.DeploymentGeneration); err != nil {
 			return err
@@ -391,13 +457,17 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 	if err := saveJSON(file, r); err != nil {
 		return err
 	}
+	if limited {
+		return requestErr
+	}
 	return a.send(ctx, file, r)
 }
 
-func (a client) verifyLease(ctx context.Context, l c.DeploymentLease) bool {
+func (a client) verifyLease(ctx context.Context, l c.DeploymentLease) (bool, error) {
 	var resp c.LeaseVerifyResponse
 	req := c.LeaseVerifyRequest{RunID: l.RunID, LeaseID: l.LeaseID, AttemptNo: l.AttemptNo, AuthorizationRevision: l.AuthorizationRevision, DeploymentGeneration: l.DeploymentGeneration}
-	return a.post(ctx, "verify-lease", req, &resp) == nil && resp.Authorized
+	err := a.post(ctx, "verify-lease", req, &resp)
+	return err == nil && resp.Authorized, err
 }
 
 func (a *client) run(ctx context.Context, dir, path string, once bool) error {
@@ -413,14 +483,19 @@ func (a *client) run(ctx context.Context, dir, path string, once bool) error {
 	if err != nil || len(a.key) != ed25519.PrivateKeySize || a.AgentID == uuid.Nil {
 		return errors.New("invalid agent identity")
 	}
+	consecutive := 0
 	for {
 		err = a.cycle(ctx, dir, path, once)
 		if once {
 			return err
 		}
-		delay := time.Second
+		delay := cycleDelay(a.readonly, err, consecutive)
+		if _, limited := err.(throttled); limited {
+			consecutive++
+		} else {
+			consecutive = 0
+		}
 		if err != nil {
-			delay = 10 * time.Second
 			fmt.Fprintln(os.Stderr, "agent cycle failed, retrying")
 		}
 		select {

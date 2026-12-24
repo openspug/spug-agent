@@ -153,6 +153,104 @@ func testClient(t *testing.T, h recorder) client {
 	return client{identity: identity{API: "https://agent.test", EnrollResponse: c.EnrollResponse{AgentID: uuid.New()}}, key: key, transport: h}
 }
 
+func TestDaemonCadence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	must(t, save(path, []byte("agent_mode: readonly\ndiscover_unmanaged_enabled: true\n")))
+	hb := c.HeartbeatResponse{AgentMode: "readonly"}
+	var beats, discoveries, polls int
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch filepath.Base(r.URL.Path) {
+		case "heartbeat":
+			beats++
+			json.NewEncoder(w).Encode(hb)
+		case "discovery":
+			discoveries++
+			json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+		case "poll":
+			polls++
+			json.NewEncoder(w).Encode(c.PollResponse{})
+		default:
+			t.Fatal(r.URL)
+		}
+	})
+	a.scanRoot = t.TempDir()
+	step := func() { must(t, a.cycle(t.Context(), dir, path, false)) }
+	for range 10 {
+		step()
+	}
+	if beats != 1 || discoveries != 1 || polls != 0 || !a.readonly ||
+		time.Until(a.nextDiscovery) < 4*time.Minute || time.Until(a.nextHeartbeat) < 25*time.Second {
+		t.Fatalf("idle activity: %d heartbeats, %d discoveries, %d polls", beats, discoveries, polls)
+	}
+	a.nextHeartbeat = time.Time{}
+	step()
+	if beats != 2 || discoveries != 1 {
+		t.Fatal("unnecessary discovery")
+	}
+	hb.AgentMode = "managed"
+	hb.DesiredStateVersion++
+	must(t, save(path, []byte("agent_mode: managed\ndiscover_unmanaged_enabled: true\n")))
+	step()
+	step()
+	if beats != 3 || discoveries != 2 || polls != 2 || a.readonly {
+		t.Fatal("missed management change")
+	}
+	a.nextDiscovery = time.Time{}
+	step()
+	if discoveries != 3 {
+		t.Fatal("missed periodic discovery")
+	}
+}
+
+func TestRateLimitRetry(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for header, want := range map[string]time.Duration{
+		"45": 45 * time.Second, now.Add(time.Minute).Format(http.TimeFormat): time.Minute,
+		"999999": 5 * time.Minute, "-1": 0, "invalid": 0, now.Add(-time.Minute).Format(http.TimeFormat): 0,
+	} {
+		if got := retryAfter(header, now); got != want {
+			t.Fatal(header, got)
+		}
+	}
+	for attempt, base := range []time.Duration{10, 20, 40, 80, 80} {
+		delay := cycleDelay(false, throttled{}, attempt)
+		if delay < base*time.Second || delay >= base*time.Second*6/5 {
+			t.Fatal("backoff", attempt, delay)
+		}
+	}
+	if delay := cycleDelay(true, nil, 0); delay < 30*time.Second || delay >= 36*time.Second {
+		t.Fatal("idle delay", delay)
+	}
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, uuid.NewString()+".json")
+	must(t, saveJSON(file, c.ReceiptRequest{RunID: uuid.New()}))
+	var bodies [][]byte
+	var nonces []string
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		must(t, err)
+		bodies = append(bodies, body)
+		nonces = append(nonces, r.Header.Get("X-Nonce"))
+		if len(bodies) == 1 {
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(429)
+			return
+		}
+		json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+	})
+	err := a.replay(t.Context(), dir)
+	if delay := cycleDelay(false, err, 0); delay < 45*time.Second || delay >= 54*time.Second || len(bodies) != 1 {
+		t.Fatal("ignored retry-after", delay)
+	}
+	must(t, a.replay(t.Context(), dir))
+	must(t, a.replay(t.Context(), dir))
+	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) || nonces[0] == "" || nonces[0] == nonces[1] {
+		t.Fatal("receipt replay must preserve body, use fresh signature and stop after ack")
+	}
+}
+
 func TestPermanentReceiptConflict(t *testing.T) {
 	dir := t.TempDir()
 	receipts := filepath.Join(dir, "receipts")
@@ -215,6 +313,61 @@ func TestPermanentReceiptConflict(t *testing.T) {
 	}
 }
 
+func TestRateLimitedDeploymentReplaysOnlyReceipt(t *testing.T) {
+	f := issue(t, "ECDSA_P256")
+	cfgPath := filepath.Join(t.TempDir(), "agent.yaml")
+	_, err := initBinding(initBindingOptions{ConfigPath: cfgPath, SiteDir: f.Dir, BindingID: f.lease.BindingID.String(),
+		Domain: host, Target: "nginx", AuthRevision: 1, DeploymentGen: 1, Yes: true})
+	must(t, err)
+	cfg, err := readConfig(cfgPath)
+	must(t, err)
+	hb := c.HeartbeatResponse{AgentMode: "managed"}
+	var sent int
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch filepath.Base(r.URL.Path) {
+		case "heartbeat":
+			json.NewEncoder(w).Encode(hb)
+		case "verify-lease":
+			json.NewEncoder(w).Encode(c.LeaseVerifyResponse{Authorized: true})
+		case "receipts":
+			var rec c.ReceiptRequest
+			must(t, json.NewDecoder(r.Body).Decode(&rec))
+			if rec.Status != "awaiting_external_verify" || rec.ExternalVerifyStatus != "pending" {
+				t.Fatal(rec)
+			}
+			sent++
+			if sent == 1 {
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(429)
+				return
+			}
+			json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+		default:
+			t.Fatal(r.URL)
+		}
+	})
+	m := new(fake)
+	a.roots = f.roots
+	a.checkAdmin = func(string) bool { return true }
+	a.makeTarget = func(cfg config, b binding) target {
+		tgt := cfg.target(b)
+		tgt.runner, tgt.verifier = m, m
+		return tgt
+	}
+	dir := t.TempDir()
+	run := func() error {
+		return a.execute(t.Context(), cfg, cfgPath, dir, hb, []string{"nginx"}, f.lease, uuid.New())
+	}
+	if err = run(); err != (throttled{30 * time.Second}) {
+		t.Fatal("expected 429 after reload", err)
+	}
+	must(t, run())
+	must(t, a.replay(t.Context(), dir))
+	if sent != 2 || len(m.calls) != 2 || len(m.pins) != 1 {
+		t.Fatal("deployment repeated after 429", sent, m.calls)
+	}
+}
+
 func TestSignedLeaseAndBundle(t *testing.T) {
 	f := issue(t, "ECDSA_P256")
 	id := uuid.New()
@@ -257,11 +410,11 @@ func TestSignedLeaseAndBundle(t *testing.T) {
 	})
 	var poll pollResult
 	must(t, a.post(t.Context(), "poll", c.PollRequest{}, &poll))
-	if a.verifyLease(t.Context(), f.lease) {
+	if ok, err := a.verifyLease(t.Context(), f.lease); err != nil || ok {
 		t.Fatal("denied lease")
 	}
 	authorized = true
-	if !a.verifyLease(t.Context(), f.lease) {
+	if ok, err := a.verifyLease(t.Context(), f.lease); err != nil || !ok {
 		t.Fatal("approved lease")
 	}
 	target := config{}.target(f.binding)

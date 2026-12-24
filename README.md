@@ -1,6 +1,6 @@
 # spug-agent
 
-Open-source, non-root Linux TLS certificate deployment agent for [Spug SSL](https://ssl.spug.dev) (`v1.4.3`, Apache-2.0).
+Open-source, non-root Linux TLS certificate deployment agent for [Spug SSL](https://ssl.spug.dev) (`v1.4.4`, Apache-2.0).
 
 开源非 root Linux 证书自动部署与续签 Agent（Apache-2.0），专为 [Spug SSL](https://ssl.spug.dev) 设计：私钥永不离开服务器、零远程代码执行（Zero RCE）、默认只读、原子软链切换与三态回滚验真。
 
@@ -75,6 +75,8 @@ make release
 ---
 
 ## CLI Commands
+
+An idle Agent sends heartbeats roughly every 30 seconds and, if enabled, discovery reports about every five minutes. On HTTP 429 it honors Retry-After and adds jitter and backoff. Retrying a saved deployment receipt does not repeat the installation or reload.
 
 | Command | Purpose |
 | --- | --- |
