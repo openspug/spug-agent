@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"syscall"
 )
 
@@ -37,12 +39,31 @@ func lockDir(dir string) (*os.File, error) {
 }
 
 func readFile(path string, private bool) ([]byte, error) {
+	return readWithGroup(path, private, "")
+}
+
+func groupID(name string) (int, error) {
+	g, err := user.LookupGroup(name)
+	if err != nil {
+		return -1, err
+	}
+	return strconv.Atoi(g.Gid)
+}
+
+func readWithGroup(path string, private bool, group string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
+	if err == nil && private && group != "" && info.Mode().Perm() == 0640 {
+		gid, err := groupID(group)
+		if err != nil || int(info.Sys().(*syscall.Stat_t).Gid) != gid {
+			return nil, invalidConfig
+		}
+		private = false
+	}
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 || private && info.Mode()&0177 != 0 {
 		return nil, errors.New("unsafe file or permissions")
 	}
@@ -58,14 +79,22 @@ func syncDir(dir string) error {
 	return f.Sync()
 }
 
-func save(path string, data []byte) error {
+func save(path string, data []byte) error { return saveOwned(path, data, -1, -1, 0600) }
+
+func saveOwned(path string, data []byte, uid, gid int, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err = f.Chmod(0600); err == nil {
+	if uid >= 0 || gid >= 0 {
+		err = f.Chown(uid, gid)
+	}
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
 		_, err = f.Write(data)
 	}
 	if err == nil {

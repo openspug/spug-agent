@@ -251,6 +251,24 @@ func TestRateLimitRetry(t *testing.T) {
 	}
 }
 
+func TestExpiredLeaseDoesNotBlockReclaim(t *testing.T) {
+	dir := t.TempDir()
+	l := c.DeploymentLease{RunID: uuid.New(), LeaseID: uuid.New(), DeploymentJobID: uuid.New(), BindingID: uuid.New(), AttemptNo: 1}
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(409) })
+	must(t, a.execute(t.Context(), config{}, "", dir, c.HeartbeatResponse{}, nil, l, uuid.Nil))
+	path := filepath.Join(dir, l.RunID.String()+".json")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("expired lease saved")
+	}
+	must(t, saveJSON(path, failure(l, "preflight", c.ErrLeaseExpired)))
+	must(t, a.replay(t.Context(), dir))
+	for _, file := range []string{path, path + ".stale"} {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatal("preflight blocks reclaim")
+		}
+	}
+}
+
 func TestPermanentReceiptConflict(t *testing.T) {
 	dir := t.TempDir()
 	receipts := filepath.Join(dir, "receipts")
@@ -653,6 +671,10 @@ bindings:
 	badRev.AuthorizationRevision = 2
 	if err := restarted.execute(t.Context(), cfg, cfgPath, receiptsDir, hb, caps, badRev, cert3); err == nil {
 		t.Fatal("expected authorization_revision mismatch to be rejected")
+	}
+	last := receipts[len(receipts)-1]
+	if last.RunID != badRev.RunID || last.Status != "failed" || last.FailedStage == nil || *last.FailedStage != "preflight" {
+		t.Fatal("missing failed preflight receipt")
 	}
 
 	// Lease below configured minimum b.Generation in agent.yaml must also be rejected on fresh state.

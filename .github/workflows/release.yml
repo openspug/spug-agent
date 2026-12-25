@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (defaults to the selected tag ref)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Select release tag
+        id: version
+        env:
+          TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "::error::Select or enter an existing version tag such as v1.0.0"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet, race tests and installer syntax
+        run: make test
+
+      - name: Build Linux amd64 and arm64 binaries, installer, unit and SHA256SUMS
+        env:
+          VERSION: ${{ steps.version.outputs.tag }}
+        run: |
+          make release VERSION="$VERSION"
+          cd dist/downloads
+          sha256sum -c SHA256SUMS
+          test "$(./spug-agent-linux-amd64 -version)" = "$VERSION"
+          ./spug-agent-linux-amd64 version | grep -F "\"agent_version\":\"$VERSION\""
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/downloads/spug-agent-linux-amd64
+            dist/downloads/spug-agent-linux-arm64
+            dist/downloads/install.sh
+            dist/downloads/spug-agent.service
+            dist/downloads/SHA256SUMS
+          body: |
+            **Linux amd64 / arm64** · Verify the installer first. It checks the selected binary against this release's SHA256SUMS before installing.
+
+            ```sh
+            (
+              set -eu
+              base="https://github.com/openspug/spug-agent/releases/download/${{ steps.version.outputs.tag }}"
+              tmp=$(mktemp -d)
+              trap 'rm -rf "$tmp"' EXIT
+              cd "$tmp"
+              curl -fsSLO "$base/install.sh"
+              curl -fsSLO "$base/SHA256SUMS"
+              awk '$2 == "install.sh"' SHA256SUMS | sha256sum -c -
+              sudo env SPUG_DOWNLOAD_BASE="$base" sh ./install.sh
+            )
+            ```
+
+            [Enroll in read-only mode and authorize a site](https://github.com/openspug/spug-agent/blob/${{ steps.version.outputs.tag }}/README.md).

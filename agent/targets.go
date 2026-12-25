@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/smtp"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -49,14 +50,14 @@ func configFailure(stderr []byte, err error) error {
 }
 
 type systemRunner struct{}
-type localVerifier struct{}
+type localVerifier struct{ addr string }
 
 var commands = map[string][2][]string{
 	"nginx":   {{"nginx", "-t"}, {"systemctl", "reload", "nginx"}},
-	"apache":  {{"apachectl", "configtest"}, {"apachectl", "graceful"}},
+	"apache":  {{"apachectl", "configtest"}, {"systemctl", "reload", "apache2.service"}},
 	"haproxy": {{"haproxy", "-c", "-f", "/etc/haproxy/haproxy.cfg"}, {"systemctl", "reload", "haproxy"}},
-	"postfix": {{"postfix", "check"}, {"postfix", "reload"}},
-	"dovecot": {{"doveconf", "-n"}, {"doveadm", "reload"}},
+	"postfix": {{"postconf", "-n"}, {"systemctl", "reload", "postfix.service"}},
+	"dovecot": {{"doveconf", "-n"}, {"systemctl", "reload", "dovecot.service"}},
 }
 
 func program(name string) string {
@@ -83,7 +84,7 @@ func capabilities(cfg config) []string {
 	for _, t := range []string{"nginx", "apache", "haproxy", "postfix", "dovecot", "files_hook"} {
 		pair := commands[t]
 		if (t == "files_hook" && len(cfg.Hooks) > 0) || (t != "files_hook" && program(pair[0][0]) != "" && program(pair[1][0]) != "") {
-			if c.SupportsTarget(version, t, []string{t}) {
+			if c.SupportsTarget(protocolVersion, t, []string{t}) {
 				out = append(out, t)
 			}
 		}
@@ -108,15 +109,25 @@ func (systemRunner) Run(ctx context.Context, name string, args ...string) error 
 	return nil
 }
 
-func (localVerifier) Verify(ctx context.Context, domain, protocol string, port int, pin [32]byte) error {
+func (v localVerifier) Verify(ctx context.Context, domain, protocol string, port int, pin [32]byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := new(net.Dialer).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
+	addresses := []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), net.JoinHostPort("::1", strconv.Itoa(port))}
+	if v.addr != "" {
+		addresses = []string{v.addr}
+	}
+	var err error
+	for _, addr := range addresses {
+		var conn net.Conn
+		conn, err = new(net.Dialer).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			continue
+		}
+		err = handshake(ctx, conn, domain, protocol, pin)
+		conn.Close()
 		return err
 	}
-	defer conn.Close()
-	return handshake(ctx, conn, domain, protocol, pin)
+	return err
 }
 func handshake(ctx context.Context, conn net.Conn, domain, protocol string, pin [32]byte) error {
 	deadline, _ := ctx.Deadline()
@@ -170,9 +181,20 @@ func (t target) verify(ctx context.Context, pin [32]byte) error {
 }
 func (cfg config) target(b binding) target {
 	actions := commands[b.Target]
+	if b.Target == "apache" {
+		for _, dir := range []string{"/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"} {
+			if _, err := os.Stat(filepath.Join(dir, "apache2.service")); err == nil {
+				break
+			}
+			if _, err := os.Stat(filepath.Join(dir, "httpd.service")); err == nil {
+				actions[1] = []string{"systemctl", "reload", "httpd.service"}
+				break
+			}
+		}
+	}
 	if b.Target == "files_hook" {
 		h := cfg.Hooks[b.Hook]
 		actions = [2][]string{{h.Check}, {h.Reload}}
 	}
-	return target{binding: b, actions: actions, runner: systemRunner{}, verifier: localVerifier{}}
+	return target{binding: b, actions: actions, runner: systemRunner{}, verifier: localVerifier{addr: b.VerifyAddr}}
 }

@@ -24,6 +24,13 @@ import (
 	c "github.com/openspug/spug-agent/internal/protocol"
 )
 
+func pendingDirectory(path string) error {
+	if err := directory(path); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0700)
+}
+
 func names(domain string, sans []string) ([]string, error) {
 	var out []string
 	for _, s := range append([]string{domain}, sans...) {
@@ -82,7 +89,7 @@ func newCSR(dir string, dns []string, algo string) ([]byte, error) {
 		return nil, err
 	}
 	pending := filepath.Join(dir, "pending")
-	if err = directory(pending); err != nil {
+	if err = pendingDirectory(pending); err != nil {
 		return nil, err
 	}
 	// A new private key invalidates the previous pending chain and order.
@@ -110,7 +117,7 @@ func (a client) submitCSR(ctx context.Context, b binding, task c.AgentCSRTask) e
 	}
 	defer lock.Close()
 	pending := filepath.Join(b.Dir, "pending")
-	if err = directory(pending); err != nil {
+	if err = pendingDirectory(pending); err != nil {
 		return err
 	}
 	file := filepath.Join(pending, "csr.json")
@@ -156,7 +163,7 @@ func (a client) download(ctx context.Context, id uuid.UUID, l c.DeploymentLease)
 
 func (t target) ensureBundle(l c.DeploymentLease, roots *x509.CertPool) error {
 	pending := filepath.Join(t.Dir, "pending")
-	if err := directory(pending); err != nil {
+	if err := pendingDirectory(pending); err != nil {
 		return err
 	}
 	path := filepath.Join(pending, "fullchain.pem")
@@ -232,30 +239,40 @@ func verifyBundle(b binding, l c.DeploymentLease, chain, key []byte, roots *x509
 	if !strings.EqualFold(strings.ReplaceAll(l.TargetFingerprint, ":", ""), hex.EncodeToString(pin[:])) || c.NormalizeSerial(l.TargetSerial) != serial(cert) {
 		return zero, mismatch
 	}
+	pool, err := intermediates(chain)
+	if err != nil {
+		return zero, err
+	}
+	_, err = cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: pool, DNSName: b.hostname()})
+	return pin, err
+}
+
+// Only certificate PEM blocks may be copied to public release files.
+func intermediates(chain []byte) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	rest := bytes.TrimSpace(chain)
 	for i := 0; len(rest) > 0; i++ {
 		if !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
-			return zero, mismatch
+			return nil, mismatch
 		}
 		block, tail := pem.Decode(rest)
-		if block == nil || block.Type != "CERTIFICATE" {
-			return zero, mismatch
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			bytes.Count(rest[:len(rest)-len(tail)], []byte("-----BEGIN ")) != 1 {
+			return nil, mismatch
 		}
 		ca, e := x509.ParseCertificate(block.Bytes)
 		if e != nil {
-			return zero, e
+			return nil, e
 		}
 		if i > 0 {
 			if !ca.IsCA {
-				return zero, mismatch
+				return nil, mismatch
 			}
 			pool.AddCert(ca)
 		}
 		rest = bytes.TrimSpace(tail)
 	}
-	_, err = cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: pool, DNSName: b.hostname()})
-	return pin, err
+	return pool, nil
 }
 
 func stage(b binding, l c.DeploymentLease, roots *x509.CertPool) (string, [32]byte, error) {
@@ -273,30 +290,63 @@ func stage(b binding, l c.DeploymentLease, roots *x509.CertPool) (string, [32]by
 	if err != nil {
 		return "", zero, err
 	}
-	dir := filepath.Join(b.Dir, "releases")
-	if err = directory(dir); err != nil {
+	release := filepath.Join("releases", l.RunID.String())
+	if err = b.writeRelease(release, chain, key, -1, -1); err != nil {
 		return "", zero, err
+	}
+	return release, pin, nil
+}
+
+func (b binding) writeRelease(release string, chain, key []byte, uid, gid int) error {
+	dir := filepath.Join(b.Dir, "releases")
+	if err := directory(dir); err != nil {
+		return err
 	}
 	tmp, err := os.MkdirTemp(dir, ".stage-")
 	if err != nil {
-		return "", zero, err
+		return err
 	}
 	defer os.RemoveAll(tmp)
-	if err = os.Chmod(tmp, 0750); err != nil {
-		return "", zero, err
+	keyMode := os.FileMode(0600)
+	if b.TargetGroup != "" {
+		gid, err = groupID(b.TargetGroup)
+		if err != nil {
+			return err
+		}
+		keyMode = 0640
+		for _, path := range []string{b.Dir, dir} {
+			if err = os.Lchown(path, -1, gid); err != nil {
+				return err
+			}
+			if err = os.Chmod(path, 0750); err != nil {
+				return err
+			}
+		}
 	}
-	files := map[string][]byte{"privkey.pem": key, "fullchain.pem": chain}
+	leaf, _ := pem.Decode(chain)
+	files := map[string][]byte{"privkey.pem": key, "fullchain.pem": chain, "cert.pem": pem.EncodeToMemory(leaf)}
 	if b.Target == "haproxy" {
 		files["combined.pem"] = bytes.Join([][]byte{chain, key}, []byte("\n"))
 	}
 	for name, data := range files {
-		if err = save(filepath.Join(tmp, name), data); err != nil {
-			return "", zero, err
+		mode := keyMode
+		if name == "fullchain.pem" || name == "cert.pem" {
+			mode = 0644
+		}
+		if err = saveOwned(filepath.Join(tmp, name), data, uid, gid, mode); err != nil {
+			return err
 		}
 	}
-	release := filepath.Join("releases", l.RunID.String())
-	if err = os.Rename(tmp, filepath.Join(b.Dir, release)); err != nil {
-		return "", zero, err
+	if uid >= 0 || gid >= 0 {
+		if err = os.Lchown(tmp, uid, gid); err != nil {
+			return err
+		}
 	}
-	return release, pin, syncDir(dir)
+	if err = os.Chmod(tmp, 0750); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, filepath.Join(b.Dir, release)); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }

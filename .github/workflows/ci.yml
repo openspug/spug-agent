@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
@@ -17,18 +20,15 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet
-        run: go vet ./...
+      - name: Vet, race tests and installer syntax
+        run: make test
 
-      - name: Test
-        run: go test -race -count=1 ./...
-
-      - name: Validate install script syntax
-        run: sh -n agent/packaging/install.sh
-
-      - name: Cross-compile Linux amd64 & arm64
+      - name: Build and check both Linux release packages
+        env:
+          VERSION: v0.0.0-ci
         run: |
-          mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/spug-agent-linux-amd64 ./cmd/spug-agent
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/spug-agent-linux-arm64 ./cmd/spug-agent
-          ls -lh dist/
+          make release VERSION="$VERSION"
+          cd dist/downloads
+          sha256sum -c SHA256SUMS
+          test "$(./spug-agent-linux-amd64 -version)" = "$VERSION"
+          ./spug-agent-linux-amd64 version | grep -F "\"agent_version\":\"$VERSION\""

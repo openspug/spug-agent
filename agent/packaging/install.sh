@@ -92,7 +92,8 @@ if ! id -u spug-agent >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root /etc/spug
-install -d -m 0750 -o spug-agent -g spug-agent /var/lib/spug-agent /etc/ssl/spug
+install -d -m 0750 -o spug-agent -g spug-agent /var/lib/spug-agent
+install -d -m 0755 -o spug-agent -g spug-agent /etc/ssl/spug
 [ -d /usr/local/bin ] || install -d -m 0755 -o root -g root /usr/local/bin
 install -m 0755 -o root -g root "$tmp/$file" /usr/local/bin/spug-agent
 

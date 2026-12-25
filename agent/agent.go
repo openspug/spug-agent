@@ -15,6 +15,9 @@ import (
 	c "github.com/openspug/spug-agent/internal/protocol"
 )
 
+// BuildVersion is the CLI release shown by version and preflight.
+var BuildVersion = protocolVersion
+
 func Run(ctx context.Context, args []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -59,6 +62,10 @@ func Run(ctx context.Context, args []string) error {
 		flags.StringVar(&initOpts.SiteID, "site-id", "", "legacy alias for --binding-id")
 		flags.StringVar(&initOpts.BindingID, "binding-id", "", "authorized binding UUID for this host")
 		flags.StringVar(&initOpts.Domain, "domain", "", "site domain")
+		flags.StringVar(&initOpts.VerifyAddr, "verify-addr", "", "local verification host:port")
+		flags.StringVar(&initOpts.TargetGroup, "target-group", "", "group allowed to read deployed keys")
+		flags.StringVar(&initOpts.ImportFromCert, "import-from-cert", "", "existing PEM certificate chain")
+		flags.StringVar(&initOpts.ImportFromKey, "import-from-key", "", "matching private PEM key")
 		flags.StringVar(&initOpts.ServerName, "server-name", "", "authorized TLS name for live verification")
 		flags.StringVar(&initOpts.Sans, "sans", "", "optional comma-separated SANs")
 		flags.StringVar(&initOpts.Target, "target", "nginx", "service target type")
@@ -101,7 +108,7 @@ func Run(ctx context.Context, args []string) error {
 	}
 	cfg, err := readConfig(path)
 	if cmd == "version" || cmd == "preflight" {
-		view := c.AgentView{AgentVersion: version, AgentMode: "readonly", OSArch: runtime.GOOS + "/" + runtime.GOARCH, Status: "offline", Capabilities: capabilities(cfg), DiscoveredSites: []c.DiscoveredSite{}}
+		view := c.AgentView{AgentVersion: BuildVersion, AgentMode: "readonly", OSArch: runtime.GOOS + "/" + runtime.GOARCH, Status: "offline", Capabilities: capabilities(cfg), DiscoveredSites: []c.DiscoveredSite{}}
 
 		if err == nil {
 			view.AgentMode = cfg.Mode

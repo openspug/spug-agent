@@ -3,10 +3,12 @@ package agent
 import (
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -15,7 +17,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const version = "1.4.4"
+// The API gates targets on this compatibility level, independently of GitHub tags.
+const protocolVersion = "1.4.4"
 const defaultConfig = "/etc/spug/agent.yaml"
 const defaultStateDir = "/var/lib/spug-agent"
 
@@ -38,6 +41,8 @@ type binding struct {
 	Dir             string   `yaml:"site_dir,omitempty"`
 	Hook            string   `yaml:"hook,omitempty"`
 	Protocol        string   `yaml:"protocol,omitempty"`
+	VerifyAddr      string   `yaml:"verify_addr,omitempty"`
+	TargetGroup     string   `yaml:"target_group,omitempty"`
 	Port            int      `yaml:"port,omitempty"`
 	Revision        int64    `yaml:"authorization_revision"`
 	Generation      int64    `yaml:"deployment_generation"`
@@ -53,6 +58,7 @@ func (b binding) hostname() string {
 	return strings.Replace(b.Domain, "*.", "www.", 1)
 }
 
+var groupName = regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$")
 var hookName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,63}$")
 var executable = regexp.MustCompile("^/[a-zA-Z0-9_./+-]+$")
 var invalidConfig = errors.New("invalid or unsafe local configuration")
@@ -121,6 +127,16 @@ func validateConfig(cfg config, path string) (config, error) {
 			return config{}, invalidConfig
 		}
 		used[d] = true
+		if b.VerifyAddr != "" {
+			host, port, err := net.SplitHostPort(b.VerifyAddr)
+			n, parseErr := strconv.ParseUint(port, 10, 16)
+			if err != nil || host == "" || strings.ContainsAny(host, " /\t\r\n") || parseErr != nil || n == 0 {
+				return config{}, invalidConfig
+			}
+		}
+		if b.TargetGroup != "" && !groupName.MatchString(b.TargetGroup) {
+			return config{}, invalidConfig
+		}
 		if b.ServerName != "" {
 			host, e := c.NormalizeDomain(b.ServerName)
 			if e != nil || host != b.ServerName || strings.Contains(host, "*") || host != d && (!strings.HasPrefix(d, "*.") || !strings.HasSuffix(host, d[1:]) || strings.Count(host, ".") != strings.Count(d, ".")) {

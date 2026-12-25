@@ -1,134 +1,161 @@
-# spug-agent
+English | [简体中文](README.zh-CN.md)
 
-Open-source, non-root Linux TLS certificate deployment agent for [Spug SSL](https://ssl.spug.dev) (`v1.4.4`, Apache-2.0).
+# Spug SSL Agent
 
-开源非 root Linux 证书自动部署与续签 Agent（Apache-2.0），专为 [Spug SSL](https://ssl.spug.dev) 设计：私钥永不离开服务器、零远程代码执行（Zero RCE）、默认只读、原子软链切换与三态回滚验真。
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Go version](https://img.shields.io/github/go-mod/go-version/openspug/spug-agent)](go.mod)
+[![CI](https://github.com/openspug/spug-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/openspug/spug-agent/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/openspug/spug-agent)](https://github.com/openspug/spug-agent/releases/latest)
 
----
+**An open-source, non-root Linux SSL/TLS deployment agent for [Spug SSL](https://ssl.spug.dev).** With 64-day, 100-day and 47-day certificates, one question comes up more often. After renewal, do clients actually receive the new certificate?
 
-## Quick Install (Linux `amd64` / `arm64`)
+Spug Agent generates keys on the host, checks the certificate and service configuration, reloads the service and verifies the live TLS handshake. It opens **no inbound management port**.
 
-```sh
-curl -fsSL https://ssl.spug.dev/install.sh | sudo sh
-```
+[Security model](https://ssl.spug.dev/security) · [Local CLI and `spug mcp`](https://ssl.spug.dev/ai) · [Report a vulnerability](SECURITY.md)
 
-- **Default read-only & discovery OFF**: `install.sh` verifies the binary against [`SHA256SUMS`](https://ssl.spug.dev/downloads/SHA256SUMS), creates a dedicated `spug-agent` system user, initializes `/var/lib/spug-agent` (`0750`) and `/etc/ssl/spug` (`0750`), installs a hardened `spug-agent.service` systemd unit (`NoNewPrivileges=true`), and installs a minimal reload-only Polkit rule when Polkit is present.
-- **Opt-in read-only site discovery**: pass `--discover` only if you want `spug-agent` to report discovered sites and Certbot/acme.sh conflicts:
+## Why an agent when OpenSpug is agentless?
 
-```sh
-curl -fsSL https://ssl.spug.dev/install.sh | sudo sh -s -- --discover
-```
+[OpenSpug](https://github.com/openspug/spug) can manage hosts over SSH. For certificate renewals, TLS private keys should never leave the server, and a cloud platform shouldn't need your root SSH key. A small local process can run `nginx -t`, `haproxy -c` or `postconf -n` with the host's own configuration, request a graceful reload and check the certificate served by the local listener using TLS with SNI or SMTP STARTTLS.
 
-### Verify Checksums Manually
+If a local check fails after the switch, the agent automatically rolls back. It restores the prior symlink, reloads if needed and verifies the previous certificate. A failed recovery is reported explicitly.
 
-Release checksums are published at [`https://ssl.spug.dev/downloads/SHA256SUMS`](https://ssl.spug.dev/downloads/SHA256SUMS):
+## Supported Linux targets
 
-```sh
-file=spug-agent-linux-amd64 # or spug-agent-linux-arm64
-curl -fsSLO "https://ssl.spug.dev/downloads/$file"
-curl -fsSLO "https://ssl.spug.dev/downloads/SHA256SUMS"
-awk -v file="$file" '$2 == file {print}' SHA256SUMS | sha256sum -c -
-sudo install -m 0755 "$file" /usr/local/bin/spug-agent
-```
-
----
-
-## Build from Source
-
-Requires Go 1.26.12 or later.
-
-```sh
-# Local build
-go build ./cmd/spug-agent
-
-# Run full test suite (with race detector)
-make test
-
-# Cross-compile Linux amd64/arm64 release artifacts + install.sh + SHA256SUMS
-make release
-```
-
----
-
-## Security Architecture
-
-| Guarantee | Mechanism |
-| --- | --- |
-| **Dedicated Non-Root Account** | Runs as system user `spug-agent` (`run` refuses `euid == 0`). Hardened systemd unit with `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `UMask=0027`, and `ReadWritePaths=/var/lib/spug-agent /etc/ssl/spug`. |
-| **Outbound HTTPS Only · Ed25519 Signed** | Opens **no inbound management port**. Every API request after enrollment is signed with the host's local Ed25519 private key (`X-Signature`, `X-Agent-ID`, `X-Timestamp`, `X-Nonce`) with timestamp window and nonce replay protection. |
-| **Private Keys Never Leave the Host** | For `agent_local_csr`, `spug-agent` generates the site private key (`0600`) locally under `pending/privkey.pem` and submits only the public CSR and public-key SHA-256 digest. After issuance, it downloads only the public certificate chain and verifies keypair match, SANs, serial, fingerprint, and trust chain locally before staging. |
-| **Zero RCE · Root-Controlled Local Config** | `/etc/spug/agent.yaml`, hook executables, and all parent directories must be root-owned and non-group/world-writable. The control plane can reference an approved named hook only — never remote shell commands, scripts, or arguments. |
-| **Atomic Switch & 3-State Rollback Evidence** | Stages into `releases/<runID>`, atomically updates `previous` and `current` symlinks, validates target config syntax before reload, reloads with 15s timeout and clean environment, and pins the live loopback TLS/STARTTLS handshake. On any failure, automatically restores the previous release and reports 3-state rollback evidence (`symlink_restored`, `reload_restored: null \| true \| false`, `local_rollback_handshake_ok`). |
-| **Monotonic Anti-Rollback & Durable Receipts** | Persists signed-off `deployment_generation` watermarks in `generations.json` and atomic `receipts/<runID>.json` markers (`.ack` once acknowledged) to prevent downgrade replays or duplicate reloads after crashes. |
-
-### Supported Linux Targets (6)
-
-| Target | Min Version | Config Check → Reload | Local Loopback Verification |
+| Target | Local check | Reload | Live check |
 | --- | --- | --- | --- |
-| `nginx` | `1.4.0` | `nginx -t` → `systemctl reload nginx` | TLS 443 (SNI + leaf SHA-256 pin) |
-| `apache` | `1.4.1` | `apachectl configtest` → `apachectl graceful` | TLS 443 |
-| `haproxy` | `1.4.2` | `haproxy -c -f /etc/haproxy/haproxy.cfg` → `systemctl reload haproxy` | TLS 443 (locally assembled `0600` `combined.pem`) |
-| `postfix` | `1.4.2` | `postfix check` → `postfix reload` | SMTP STARTTLS 25 / 587 |
-| `dovecot` | `1.4.2` | `doveconf -n` → `doveadm reload` | TLS 993 / 995 |
-| `files_hook` | `1.4.2` | Local root-owned named hook `check` → `reload` | TLS or SMTP STARTTLS on configured local port |
+| `nginx` | `nginx -t` | `systemctl reload nginx` | TLS 443 |
+| `apache` | `apachectl configtest` | `systemctl reload apache2.service` or `systemctl reload httpd.service` | TLS 443 |
+| `haproxy` | `haproxy -c -f /etc/haproxy/haproxy.cfg` | `systemctl reload haproxy` | TLS, default 443. Local `combined.pem` defaults to `0600` |
+| `postfix` | `postconf -n` | `systemctl reload postfix.service` | SMTP STARTTLS 25 or 587 |
+| `dovecot` | `doveconf -n` | `systemctl reload dovecot.service` | TLS 993 or 995 |
+| `files_hook` | Named hook `check` | Named hook `reload` | TLS or SMTP STARTTLS on the configured port |
 
----
+Apache unit selection depends on installed unit files. `postconf -n` and `doveconf -n` read the effective configuration. They cannot prove the service will serve the new certificate. Each check and reload has a 15-second timeout.
 
-## CLI Commands
+For `files_hook`, define a named pair in `/etc/spug/agent.yaml` before binding with `--target files_hook --hook mail-gateway --protocol tls --port 8443`. The programs run as `spug-agent`. Root must own the config, programs and parent directories, with no group or other write access. The control plane cannot supply shell commands, scripts or arguments.
 
-An idle Agent sends heartbeats roughly every 30 seconds and, if enabled, discovery reports about every five minutes. On HTTP 429 it honors Retry-After and adds jitter and backoff. Retrying a saved deployment receipt does not repeat the installation or reload.
-
-| Command | Purpose |
-| --- | --- |
-| `spug-agent version` | Print JSON version, mode, OS/arch, and detected capabilities. |
-| `spug-agent preflight [--config /etc/spug/agent.yaml]` | Validate local configuration, permissions, hook count, and capabilities. |
-| `spug-agent discover [--scan-dir <dir>]` | Read-only scan of TLS server configs and Certbot / `acme.sh` timer conflicts. |
-| `spug-agent enroll --api <https-origin> --name <host> --state-dir /var/lib/spug-agent --token-prompt` | One-time read-only enrollment using a hidden stdin prompt (or `--token-file <0600-path>`). Never pass tokens as CLI flags. |
-| `sudo spug-agent init-binding --binding-id <uuid> --domain <domain> --target <target> [--greenfield] --yes` | Safely initialize `/etc/ssl/spug/<domain>/{releases,pending,current}` and atomically merge a binding into `/etc/spug/agent.yaml`. |
-| `spug-agent run [--config /etc/spug/agent.yaml] [--state-dir /var/lib/spug-agent] [--once]` | Run the non-root Linux agent loop (heartbeat, optional discovery, receipt replay, long-poll, CSR & deployment execution). |
-| `spug-agent rollback <domain>` | Manually restore the `previous` release symlink, run config check + reload, and verify the live local handshake. |
-| `spug-agent csr <domain> [--key-algo ECDSA_P256\|RSA_2048] [--sans a.example.com,b.example.com]` | Generate a local `0600` private key under the site's `pending/` directory and print only the public PEM CSR to stdout. |
-
-### Example Quickstart
-
-```sh
-# 1. Inspect host
-spug-agent version
-spug-agent preflight
-spug-agent discover
-
-# 2. Enroll once in read-only mode (enter 1-hour single-use token at hidden prompt)
-sudo -u spug-agent /usr/local/bin/spug-agent enroll \
-  --api https://ssl.spug.dev \
-  --name "$(hostname)" \
-  --state-dir /var/lib/spug-agent \
-  --token-prompt
-
-# 3. Start the hardened systemd service
-sudo systemctl enable --now spug-agent
-
-# 4. Copy the approved command for this server from the console.
-# The binding UUID and revisions must match this host's current authorization.
-sudo /usr/local/bin/spug-agent init-binding \
-  --binding-id "$BINDING_ID" \
-  --domain edge.example.com \
-  --sans www.example.com \
-  --target nginx \
-  --auth-revision "$AUTH_REVISION" \
-  --deployment-gen "$DEPLOYMENT_GENERATION" \
-  --yes
+```yaml
+hooks:
+  mail-gateway:
+    check: /usr/local/sbin/check-mail-gateway
+    reload: /usr/local/sbin/reload-mail-gateway
 ```
 
----
+## Verify and install
 
-## First deployment
+Use Linux amd64 or arm64 with systemd. Pick a [published tag](https://github.com/openspug/spug-agent/releases) and replace `v1.0.0` below if needed. This checks the installer before running it as root. `SPUG_DOWNLOAD_BASE` pins the binary and its checksum manifest to the same release. The [installer](agent/packaging/install.sh) checks the binary before installing it. See [manual binary verification](SECURITY.md#verify-a-release).
 
-For an existing TLS service, prepare a rollback baseline before enabling management. Under the approved site directory, place the valid certificate chain and matching private key in `releases/backup/fullchain.pem` and `releases/backup/privkey.pem`. Make the files readable by the agent and set the key to mode `0600`. HAProxy also needs `combined.pem` at mode `0600`. Link `current` to `releases/backup` using a relative symlink. Confirm the service uses these paths. Reserve `--greenfield` for a new site without an existing certificate.
+```sh
+(
+  set -eu
+  base=https://github.com/openspug/spug-agent/releases/download/v1.0.0
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+  curl -fsSLO "$base/install.sh"
+  curl -fsSLO "$base/SHA256SUMS"
+  awk '$2 == "install.sh"' SHA256SUMS | sha256sum -c -
+  sudo env SPUG_DOWNLOAD_BASE="$base" sh ./install.sh
+)
+```
 
-Use `--server-name` for a real host covered by a wildcard and `--port` for the approved service port. Verify the public endpoint after the first deployment.
+**Installation permissions.** Root creates the `spug-agent` system account, installs the binary and [systemd unit](agent/packaging/spug-agent.service), and prepares `/var/lib/spug-agent` (`0750`) and `/etc/ssl/spug` (`0755`). Where Polkit is detected, the installer writes `/etc/polkit-1/rules.d/50-spug-agent-reload.rules`. It grants the account `reload` for six units only — nginx, apache2, httpd, haproxy, postfix and dovecot. Without Polkit, arrange equivalent narrow reload permissions locally.
 
-## Documentation & License
+**Runtime authorization.** The daemon refuses root. The unit sets `NoNewPrivileges=true` and `ProtectSystem=strict`, with writable paths for agent state and certificates. The OS grants above apply to the account immediately. The agent starts in `readonly` on a fresh install. Automated certificate writes and reloads require per-site authorization in the Console and a matching local managed binding. Reinstalling preserves existing bindings.
 
-- Agent Installation Guide: <https://ssl.spug.dev/agent>
-- Security & Trust Boundaries: <https://ssl.spug.dev/security>
-- License: [Apache License 2.0](LICENSE)
+## Enroll in read-only mode
+
+Get a one-time enrollment token from the [Spug SSL Console](https://ssl.spug.dev). Run `discover` for a local preview. To opt into periodic discovery reports, append `--discover` to the installer command above (`sh ./install.sh --discover`). Reporting is off by default. It includes site names, target types, expiry dates and possible Certbot or acme.sh conflicts. Check `skipped` for unreadable entries.
+
+```sh
+spug-agent -version
+sudo -u spug-agent /usr/local/bin/spug-agent preflight
+sudo -u spug-agent /usr/local/bin/spug-agent discover
+sudo -u spug-agent /usr/local/bin/spug-agent enroll \
+  --api https://ssl.spug.dev --name "$(hostname)" \
+  --state-dir /var/lib/spug-agent --token-prompt
+sudo systemctl enable --now spug-agent
+```
+
+Use the hidden prompt or `--token-file` with a `0600` file readable by the service account. Keep tokens out of command arguments and logs. Enrollment creates a local Ed25519 identity. Subsequent requests are signed and sent over outbound HTTPS, including heartbeats, polling and deployment receipts.
+
+## Authorize a site and import its current certificate
+
+Back up the existing configuration and resolve competing renewal jobs. Authorize the site in the Console. Use this host's **binding UUID** (distinct from the site ID), authorization revision and deployment generation (minimum `1`) for the three variables below. Match the authorized domain, target and any additional `--sans`. Pause the daemon during the changeover.
+
+```sh
+sudo systemctl stop spug-agent
+sudo /usr/local/bin/spug-agent init-binding \
+  --binding-id "$BINDING_ID" --domain edge.example.com --target nginx \
+  --auth-revision "$AUTH_REVISION" --deployment-gen "$DEPLOYMENT_GENERATION" \
+  --import-from-cert /etc/nginx/tls/fullchain.pem \
+  --import-from-key /etc/nginx/tls/privkey.pem --yes
+```
+
+Use regular PEM files. Resolve symlinks first and supply an unencrypted key with mode `0600` or `0400`. The import checks the key pair, hostname and validity period. It copies the baseline to `releases/backup`, creates the relative link `current → releases/backup` and merges the binding into `/etc/spug/agent.yaml` in `managed` mode. It leaves the originals in place and refuses to replace an existing link or backup.
+
+- **Existing baseline** — omit both import flags if `current` already points to a valid release. A new HTTP-only site can use `--greenfield` instead. It has no prior certificate to restore on the first deployment.
+- **Service access** — site directories default to `0750`. The public `fullchain.pem` and leaf `cert.pem` are `0644`. Deployed `privkey.pem` and HAProxy's `combined.pem` default to `0600`. Use `--target-group` only for a dedicated group trusted to read keys. This sets key files to `0640`. The agent must belong to that group to publish future releases.
+- **Verification** — the agent tries `127.0.0.1`, then `::1` if the connection fails. Use `--verify-addr '[::1]:8443'` to select a specific local listener. For `*.example.com` the directory is `_wildcard.example.com` and SNI defaults to `www.example.com`. Set `--server-name` to the authorized hostname if different.
+
+Point the service at `current` yourself. For Nginx, update the server block, test and reload it, then start the daemon only after confirming the existing certificate is still live. The service account must also be able to run the target's check and read its required files.
+
+```nginx
+ssl_certificate     /etc/ssl/spug/edge.example.com/current/fullchain.pem;
+ssl_certificate_key /etc/ssl/spug/edge.example.com/current/privkey.pem;
+```
+
+```sh
+sudo -u spug-agent /usr/local/bin/spug-agent preflight
+sudo -u spug-agent nginx -t && sudo systemctl reload nginx
+openssl s_client -connect 127.0.0.1:443 -servername edge.example.com </dev/null 2>/dev/null |
+  openssl x509 -noout -serial -fingerprint -sha256
+```
+
+Compare the fingerprint with `openssl x509 -in /etc/nginx/tls/fullchain.pem -noout -fingerprint -sha256`. If the checks pass and the fingerprints match, run `sudo systemctl start spug-agent`.
+
+## Renewal and recovery
+
+For `agent_local_csr`, the agent generates a `0600` TLS key inside `pending/` (`0700`). Only the public CSR and SHA-256 digest of the public key accompany the order and binding IDs. The agent downloads the public chain, verifies trust, key match, SANs, serial and fingerprint, then stages `releases/<runID>`. It rechecks authorization, switches `current` atomically, checks configuration, reloads and pins the live leaf fingerprint. Direct nodes await independent external verification. CDN and anycast bindings skip that external check.
+
+For manual rollback, keep the local managed binding and a valid `previous` release. Pause automation, restore the previous release and check the endpoint before resuming.
+
+```sh
+sudo systemctl stop spug-agent
+sudo -u spug-agent /usr/local/bin/spug-agent rollback edge.example.com
+sudo journalctl -u spug-agent -n 50
+```
+
+Manual rollback writes its status to `/var/lib/spug-agent/rollback-<domain>.json`. For automatic rollback, inspect `/var/lib/spug-agent/receipts/` for link restoration, reload and handshake results. An interrupted deployment or `rollback_failed` requires immediate inspection of `current` and the live certificate. Resolve the cause before running `sudo systemctl start spug-agent`.
+
+## Revoke and uninstall
+
+1. Stop the agent with `sudo systemctl stop spug-agent`. In the Console, revoke the site's authorization. For a single site, remove its binding from `/etc/spug/agent.yaml`, set `agent_mode: readonly` if no bindings remain, run `preflight` and restart the agent. For full removal, also revoke the agent identity and unused enrollment tokens.
+2. Move each service to independent certificate paths, configure replacement renewals, reload and verify the live endpoints. Retain required backups and audit records securely. Revoking agent access does not revoke issued certificates.
+3. For full removal, run the following only after no service depends on the agent's files. Delete each retired site directory separately. Remove only accounts, groups and hooks dedicated to this installation.
+
+```sh
+sudo systemctl disable --now spug-agent
+sudo rm -f /etc/systemd/system/spug-agent.service /etc/polkit-1/rules.d/50-spug-agent-reload.rules
+sudo systemctl daemon-reload
+sudo rm -f /usr/local/bin/spug-agent /etc/spug/agent.yaml
+sudo rm -rf /var/lib/spug-agent /etc/ssl/spug/edge.example.com
+sudo rmdir /etc/ssl/spug
+sudo userdel spug-agent
+if getent group spug-agent >/dev/null; then sudo groupdel spug-agent; fi
+```
+
+## Build and verify
+
+Use Go 1.26.12 as specified in [go.mod](go.mod) and a C compiler for the race detector.
+
+```sh
+make build
+make test
+make release VERSION=v1.0.0
+(cd dist/downloads && sha256sum -c SHA256SUMS)
+```
+
+`-version` and `--version` print the release tag (`dev` by default). `version` and `preflight` show it in JSON. Enrollment, heartbeats and target eligibility use API compatibility version `1.4.4` independently. The [release workflow](.github/workflows/release.yml) builds both Linux architectures on `v*` tags or a manual run against an existing version tag.
+
+[Apache License 2.0](LICENSE)

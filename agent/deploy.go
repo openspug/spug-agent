@@ -45,26 +45,34 @@ func (b binding) baseline(name string) (string, *x509.Certificate, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	key, err := readFile(filepath.Join(release, "privkey.pem"), true)
+	key, err := readWithGroup(filepath.Join(release, "privkey.pem"), true, b.TargetGroup)
 	if err != nil {
 		return "", nil, err
 	}
-	pair, err := tls.X509KeyPair(chain, key)
-	if err != nil || pair.Leaf == nil || pair.Leaf.VerifyHostname(b.hostname()) != nil ||
-		time.Now().Before(pair.Leaf.NotBefore) || !time.Now().Before(pair.Leaf.NotAfter) {
-		return "", nil, invalidConfig
+	cert, err := b.baselineLeaf(chain, key)
+	if err != nil {
+		return "", nil, err
 	}
 	if b.Target == "haproxy" {
-		pem, err := readFile(filepath.Join(release, "combined.pem"), true)
+		pem, err := readWithGroup(filepath.Join(release, "combined.pem"), true, b.TargetGroup)
 		if err != nil {
 			return "", nil, err
 		}
 		combined, err := tls.X509KeyPair(pem, pem)
-		if err != nil || !pair.Leaf.Equal(combined.Leaf) {
+		if err != nil || !cert.Equal(combined.Leaf) {
 			return "", nil, invalidConfig
 		}
 	}
-	return dest, pair.Leaf, nil
+	return dest, cert, nil
+}
+
+func (b binding) baselineLeaf(chain, key []byte) (*x509.Certificate, error) {
+	pair, err := tls.X509KeyPair(chain, key)
+	if err != nil || pair.Leaf == nil || pair.Leaf.VerifyHostname(b.hostname()) != nil ||
+		time.Now().Before(pair.Leaf.NotBefore) || !time.Now().Before(pair.Leaf.NotAfter) {
+		return nil, invalidConfig
+	}
+	return pair.Leaf, nil
 }
 
 // greenfieldState reports whether a site directory is eligible for safe first-time

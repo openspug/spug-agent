@@ -256,7 +256,7 @@ func (a *client) enroll(ctx context.Context, dir, name, secret string, caps []st
 		return err
 	}
 	a.key = key
-	req := c.EnrollRequest{Token: secret, Name: name, Hostname: host, OSArch: runtime.GOOS + "/" + runtime.GOARCH, AgentVersion: version, Ed25519PublicKey: pub, Capabilities: caps}
+	req := c.EnrollRequest{Token: secret, Name: name, Hostname: host, OSArch: runtime.GOOS + "/" + runtime.GOARCH, AgentVersion: protocolVersion, Ed25519PublicKey: pub, Capabilities: caps}
 	if err = a.post(ctx, "enroll", req, &a.EnrollResponse); err != nil {
 		return err
 	}
@@ -268,7 +268,7 @@ func (a *client) enroll(ctx context.Context, dir, name, secret string, caps []st
 
 func (a client) heartbeat(ctx context.Context, caps []string) (c.HeartbeatResponse, error) {
 	var hb c.HeartbeatResponse
-	err := a.post(ctx, "heartbeat", c.HeartbeatRequest{AgentVersion: version, Capabilities: caps}, &hb)
+	err := a.post(ctx, "heartbeat", c.HeartbeatRequest{AgentVersion: protocolVersion, Capabilities: caps}, &hb)
 	return hb, err
 }
 
@@ -306,6 +306,15 @@ func (a client) replay(ctx context.Context, dir string) error {
 		if err = a.send(ctx, path, r); err != nil {
 			switch err {
 			case apiStatus(400), apiStatus(404), apiStatus(409):
+				if r.Status == "failed" && r.CommitStatus == "pending" && r.FailedStage != nil && *r.FailedStage == "preflight" {
+					if err = os.Remove(path); err != nil {
+						return err
+					}
+					if err = syncDir(dir); err != nil {
+						return err
+					}
+					continue
+				}
 				if _, e := os.Lstat(path + ".stale"); !os.IsNotExist(e) {
 					return errors.New("stale evidence already exists")
 				}
@@ -410,18 +419,36 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	if !time.Now().Before(l.LeaseExpiresAt) {
+		fmt.Fprintln(os.Stderr, "agent preflight failed:", c.ErrLeaseExpired)
+		return nil
+	}
+	reject := func(code string) error {
+		receipt := failure(l, "preflight", code)
+		fmt.Fprintln(os.Stderr, "agent preflight failed:", code)
+		if err := saveJSON(file, receipt); err != nil {
+			return err
+		}
+		if err := a.send(ctx, file, receipt); err != nil {
+			return err
+		}
+		return invalidConfig
+	}
 	b, bound := cfg.Bindings[l.BindingID]
 	gens, err := loadGenerations(receipts)
 	if err != nil {
-		return err
+		return reject("GENERATION_READ_FAILED")
 	}
 	expectedMinGen := b.Generation
 	if st, ok := gens[l.BindingID]; ok {
 		expectedMinGen = max(expectedMinGen, st.AppliedGeneration)
 		b.AllowGreenfield = false
 	}
-	if !a.isAdminPath(path) || !bound || cfg.Mode != "managed" || hb.AgentMode != "managed" || l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen || !c.SupportsTarget(version, b.Target, caps) || !time.Now().Before(l.LeaseExpiresAt) {
-		return errors.New("unauthorized, unsupported or expired lease")
+	if !a.isAdminPath(path) || !bound || cfg.Mode != "managed" || hb.AgentMode != "managed" || l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen || !c.SupportsTarget(protocolVersion, b.Target, caps) {
+		if bound && (l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen) {
+			return reject(c.ErrStaleDeploymentContext)
+		}
+		return reject("LOCAL_PREFLIGHT_FAILED")
 	}
 	var requestErr error
 	approved := func() bool {
@@ -445,6 +472,9 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 		return data, err
 	}
 	r = t.deploy(ctx, l, a.roots, approved, checkpoint)
+	if r.Status == "failed" && r.ErrorCode != nil {
+		fmt.Fprintln(os.Stderr, "agent deployment failed:", *r.ErrorCode)
+	}
 	_, limited := requestErr.(throttled)
 	if limited {
 		r.ErrorCode = new("AGENT_RATE_LIMITED")
@@ -496,7 +526,7 @@ func (a *client) run(ctx context.Context, dir, path string, once bool) error {
 			consecutive = 0
 		}
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "agent cycle failed, retrying")
+			fmt.Fprintf(os.Stderr, "agent cycle failed (%T), retrying\n", err)
 		}
 		select {
 		case <-ctx.Done():
