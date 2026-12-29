@@ -214,14 +214,15 @@ func TestV2SignedTasks(t *testing.T) {
 	rescan = true
 	a.nextHeartbeat = time.Time{}
 	step()
-	if scans != 2 || len(beats[1].DriftReports) != 1 || beats[1].DriftReports[0].Status != "repaired" {
+	if scans != 2 || len(beats) != 3 || len(beats[1].DriftReports) != 1 || beats[1].DriftReports[0].Status != "repaired" || len(beats[2].DriftReports) != 0 {
 		t.Fatal(beats)
 	}
+	rescan = false
 	mode = "readonly"
 	policy()
 	a.nextHeartbeat = time.Time{}
 	step()
-	if !slices.Equal(repairs, []bool{true, true, false}) || len(beats[2].DriftReports) != 0 {
+	if !slices.Equal(repairs, []bool{true, true, false}) || len(beats[3].DriftReports) != 0 {
 		t.Fatal(repairs, beats)
 	}
 	for i, want := range []string{"prepared", "provisioned", "cleaned", "repaired", "repaired", "detected"} {
@@ -353,6 +354,97 @@ func TestDiscoveryOptOutKeepsRenewalCapabilities(t *testing.T) {
 	must(t, a.syncV2(t.Context(), config{Mode: "managed"}, true))
 }
 
+func TestV2RechecksFailedServicesAndReportsRescanImmediately(t *testing.T) {
+	var checks, scans int
+	var ready []bool
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		enc := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/agent/v2/heartbeat":
+			var in c.HeartbeatV2Request
+			must(t, json.NewDecoder(r.Body).Decode(&in))
+			ready = append(ready, in.CapabilitiesDetail["nginx"].Ready)
+			mode := "managed"
+			if len(ready) == 4 {
+				mode = "readonly"
+			}
+			// The control plane keeps rescan_requested set until discovery arrives.
+			enc.Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: mode}, DiscoverEnabled: true, RescanRequested: len(ready) >= 3})
+		case "/agent/v2/discovery":
+			scans++
+			enc.Encode(c.ActionResponse{Status: "accepted"})
+		default:
+			t.Fatal(r.URL.Path)
+		}
+	})
+	a.helperRPC = func(_ context.Context, method string, p helper.Params) (helper.Result, error) {
+		checks++
+		inv := helper.Result{Report: c.DiscoveryV2Request{ScanID: uuid.NewString(), Services: []c.DiscoveredService{{Type: "nginx"}}}}
+		if checks == 2 {
+			inv.Ready = []string{"nginx"}
+		}
+		return inv, nil
+	}
+	for range 3 {
+		a.nextHeartbeat = time.Time{}
+		must(t, a.syncV2(t.Context(), config{Mode: "managed", Discover: true}, false))
+	}
+	if checks != 3 || scans != 3 || !slices.Equal(ready, []bool{false, true, true, false}) || !a.readonly {
+		t.Fatal(checks, scans, ready, a.readonly)
+	}
+}
+
+func TestPreflightReportsLocalIdentityAndProbeDiagnostics(t *testing.T) {
+	dir, id := t.TempDir(), uuid.New()
+	must(t, saveJSON(filepath.Join(dir, "identity.json"), c.EnrollResponse{AgentID: id}))
+	cfg := config{Mode: "managed", Discover: true, Bindings: map[uuid.UUID]binding{uuid.New(): {Domain: host, Target: "nginx"}}}
+	hostname, err := os.Hostname()
+	must(t, err)
+	a := client{}
+	a.helperRPC = func(_ context.Context, method string, _ helper.Params) (helper.Result, error) {
+		if method != "inspect_instances" {
+			t.Fatal(method)
+		}
+		probe := helper.ProbeError{Code: "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND", ErrorFile: "proxy.conf", ErrorLine: 6, ErrorTarget: "localhost"}
+		return helper.Result{ProbeErrors: map[string]helper.ProbeError{"nginx": probe}, Report: c.DiscoveryV2Request{
+			Services: []c.DiscoveredService{{Type: "nginx"}}, Sites: []c.DiscoveredSiteV2{{}, {}}, Status: "partial", SkippedCount: 3,
+			Diagnostics: []c.DiscoveryDiagnostic{
+				{Code: probe.Code, Count: 1, ErrorFile: probe.ErrorFile, ErrorLine: probe.ErrorLine, ErrorTarget: probe.ErrorTarget},
+				{Code: probe.Code, Count: 2, ErrorTarget: "other.invalid"},
+			},
+		}}, nil
+	}
+	view := a.preflight(t.Context(), dir, cfg, true)
+	if !view.ConfigOK || !view.HelperOK || !view.Enrolled || view.AgentID != id || view.Hostname != hostname ||
+		!view.DiscoverUnmanagedEnabled || view.BindingCount != 1 || view.LastDiscoveryStatus != "partial" ||
+		view.LastDiscoverySkipped != 3 || view.DiscoveredSiteCount != 2 || len(view.LastDiscoveryDiagnostics) != 2 {
+		t.Fatal(view)
+	}
+	d, diag := view.CapabilitiesDetail["nginx"], view.LastDiscoveryDiagnostics[0]
+	if d.Ready || d.Reason != "CONFIG_TEST_DNS_BLOCKED" || d.ErrorFile != "proxy.conf" || d.ErrorLine != 6 || d.ErrorTarget != "localhost" ||
+		diag.Code != d.Reason || diag.ErrorFile != d.ErrorFile || diag.ErrorLine != d.ErrorLine || diag.ErrorTarget != d.ErrorTarget ||
+		view.LastDiscoveryDiagnostics[1].Code != "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND" {
+		t.Fatal(view)
+	}
+	a.helperRPC = func(context.Context, string, helper.Params) (helper.Result, error) {
+		return helper.Result{}, os.ErrNotExist
+	}
+	view = a.preflight(t.Context(), t.TempDir(), cfg, true)
+	data, err := json.Marshal(view)
+	must(t, err)
+	if !view.ConfigOK || view.HelperOK || view.Enrolled || view.LastDiscoveryStatus != "failed" ||
+		!slices.Contains(view.LastDiscoveryDiagnostics, c.DiscoveryDiagnostic{Code: "HELPER_UNAVAILABLE", Count: 1}) {
+		t.Fatal(view)
+	}
+	var out map[string]any
+	must(t, json.Unmarshal(data, &out))
+	for _, key := range []string{"agent_id", "id", "last_heartbeat_at", "status"} {
+		if _, present := out[key]; present {
+			t.Fatal("unexpected control-plane field", key)
+		}
+	}
+}
+
 func TestHelperUnavailableWithDetectedNginx(t *testing.T) {
 	root := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(root, "nginx.conf"), []byte("http { server { server_name edge.example.com; } }"), 0644))
@@ -425,5 +517,13 @@ func TestNginxCapabilityRequiresVerifiedInstance(t *testing.T) {
 		if !slices.Contains(caps, "nginx") || !detail["nginx"].Ready || detail["nginx"].AutoTakeoverReady != (mode == "managed") {
 			t.Fatal(mode, caps, detail)
 		}
+	}
+	// A stopped standard install can fail its probe alongside a healthy Baota master.
+	inv.Report.Services = []c.DiscoveredService{{Type: "nginx", InstallKind: "bt_panel"}, {Type: "nginx", InstallKind: "standard"}}
+	inv.ProbeErrors = map[string]helper.ProbeError{"nginx": {Code: "CONFIG_TEST_FAILED", ErrorFile: "nginx.conf"}}
+	caps, detail = capabilityReport(config{Mode: "managed"}, &inv)
+	d := detail["nginx"]
+	if !slices.Contains(caps, "nginx") || !d.Ready || !d.ConfigTestReady || !d.ReloadReady || !d.AutoTakeoverReady || d.Reason != "" || d.ErrorFile != "" {
+		t.Fatal(caps, d)
 	}
 }

@@ -1,10 +1,24 @@
 package protocol
 
 import (
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+var (
+	diagnosticFile   = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$`)
+	diagnosticTarget = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$`)
+)
+
+// ValidDiagnosticLocation limits public probe details to a basename, line and host.
+func ValidDiagnosticLocation(file string, line int, target string) bool {
+	return line >= 0 && line <= 100000000 && (line == 0 || file != "") &&
+		(file == "" || diagnosticFile.MatchString(file) && !strings.Contains(file, "..")) &&
+		(target == "" || diagnosticTarget.MatchString(target) && !strings.Contains(target, ".."))
+}
 
 // CapabilityDetail distinguishes absence of a feature from a missing local prerequisite.
 type CapabilityDetail struct {
@@ -16,6 +30,9 @@ type CapabilityDetail struct {
 	ReloadReady       bool   `json:"reload_ready,omitempty"`
 	AutoTakeoverReady bool   `json:"auto_takeover_ready,omitempty"`
 	Reason            string `json:"reason,omitempty"`
+	ErrorFile         string `json:"error_file,omitempty"`
+	ErrorLine         int    `json:"error_line,omitempty"`
+	ErrorTarget       string `json:"error_target,omitempty"`
 }
 
 type DriftReport struct {
@@ -38,8 +55,11 @@ type HeartbeatV2Response struct {
 }
 
 type DiscoveryDiagnostic struct {
-	Code  string `json:"code"`
-	Count int    `json:"count"`
+	Code        string `json:"code"`
+	Count       int    `json:"count"`
+	ErrorFile   string `json:"error_file,omitempty"`
+	ErrorLine   int    `json:"error_line,omitempty"`
+	ErrorTarget string `json:"error_target,omitempty"`
 }
 
 type DiscoveredService struct {

@@ -1,9 +1,10 @@
 // Package discovery resolves local service configurations into public inventory.
-// Only Report may be sent outside the host. File names, byte offsets and parsed
+// Only Report may be sent outside the host. Full paths, byte offsets and parsed
 // directives are exclusively for the local privileged helper.
 package discovery
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -22,15 +23,24 @@ import (
 )
 
 type Inventory struct {
-	Report    c.DiscoveryV2Request
-	Instances map[string]Instance `json:"-"`
-	Vhosts    map[string]Vhost    `json:"-"`
-	Conflicts []string
+	Report      c.DiscoveryV2Request
+	ProbeErrors map[string]ProbeError `json:"-"`
+	Instances   map[string]Instance   `json:"-"`
+	Vhosts      map[string]Vhost      `json:"-"`
+	Conflicts   []string
+}
+
+// ProbeError contains only public evidence from a failed config check.
+type ProbeError struct {
+	Code        string `json:"code"`
+	ErrorFile   string `json:"error_file,omitempty"`
+	ErrorLine   int    `json:"error_line,omitempty"`
+	ErrorTarget string `json:"error_target,omitempty"`
 }
 
 type Instance struct {
 	ID, Type, Binary, Config, Prefix, Unit, ReloadStrategy string
-	MainPID                                                int
+	MainPID, MasterPID                                     int
 	Ready                                                  bool
 	Listeners                                              []int
 }
@@ -56,7 +66,7 @@ type scanner struct {
 	root      string
 	requested string
 	fs        *os.Root
-	skips     map[string]int
+	skips     map[ProbeError]int
 	failures  map[string]bool
 	seen      map[string]bool
 	certs     map[string]*x509.Certificate
@@ -76,7 +86,16 @@ func (s *scanner) skip(code, path string) {
 		}
 		s.failures[code+":"+path] = true
 	}
-	s.skips[code]++
+	s.skips[ProbeError{Code: code}]++
+	s.Report.SkippedCount++
+}
+
+func (s *scanner) failedProbe(kind string, failure ProbeError) {
+	// Keep the first failure for the capability and all locations in the report.
+	if _, ok := s.ProbeErrors[kind]; !ok {
+		s.ProbeErrors[kind] = failure
+	}
+	s.skips[failure]++
 	s.Report.SkippedCount++
 }
 
@@ -310,9 +329,9 @@ func Scan(root string) Inventory {
 	s := scanner{
 		Inventory: Inventory{
 			Report:    c.DiscoveryV2Request{ScanID: uuid.NewString(), Status: "completed", StartedAt: &start, Services: []c.DiscoveredService{}, Sites: []c.DiscoveredSiteV2{}, Certificates: []c.DiscoveredCertificate{}, Diagnostics: []c.DiscoveryDiagnostic{}},
-			Instances: map[string]Instance{}, Vhosts: map[string]Vhost{}, Conflicts: []string{},
+			Instances: map[string]Instance{}, Vhosts: map[string]Vhost{}, Conflicts: []string{}, ProbeErrors: map[string]ProbeError{},
 		},
-		skips: map[string]int{}, failures: map[string]bool{}, seen: map[string]bool{}, certs: map[string]*x509.Certificate{}, prints: map[string]bool{}, conflicts: map[string]string{},
+		skips: map[ProbeError]int{}, failures: map[string]bool{}, seen: map[string]bool{}, certs: map[string]*x509.Certificate{}, prints: map[string]bool{}, conflicts: map[string]string{},
 	}
 	s.root = "/"
 	var err error
@@ -347,10 +366,14 @@ func Scan(root string) Inventory {
 			s.Report.Status = "partial"
 		}
 	}
-	for code, count := range s.skips {
-		s.Report.Diagnostics = append(s.Report.Diagnostics, c.DiscoveryDiagnostic{Code: code, Count: count})
+	for failure, count := range s.skips {
+		s.Report.Diagnostics = append(s.Report.Diagnostics, c.DiscoveryDiagnostic{
+			Code: failure.Code, Count: count, ErrorFile: failure.ErrorFile, ErrorLine: failure.ErrorLine, ErrorTarget: failure.ErrorTarget,
+		})
 	}
-	slices.SortFunc(s.Report.Diagnostics, func(a, b c.DiscoveryDiagnostic) int { return strings.Compare(a.Code, b.Code) })
+	slices.SortFunc(s.Report.Diagnostics, func(a, b c.DiscoveryDiagnostic) int {
+		return cmp.Or(cmp.Compare(a.Code, b.Code), cmp.Compare(a.ErrorFile, b.ErrorFile), cmp.Compare(a.ErrorLine, b.ErrorLine), cmp.Compare(a.ErrorTarget, b.ErrorTarget))
+	})
 	slices.Sort(s.Conflicts)
 	s.Report.FinishedAt = new(time.Now().UTC())
 	return s.Inventory

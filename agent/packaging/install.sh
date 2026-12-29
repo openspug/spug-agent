@@ -182,8 +182,9 @@ Type=simple
 User=root
 Group=root
 ExecStart=/usr/local/bin/spug-agent-helper
-PrivateNetwork=true
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8 ::1/128
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL
 NoNewPrivileges=true
 PrivateTmp=true
@@ -192,6 +193,7 @@ ProtectSystem=strict
 ReadWritePaths=/etc/spug/managed /etc/ssl/spug /var/lib/spug-agent/snapshots
 ReadWritePaths=-/run/nginx.pid -/run/openresty.pid -/run/apache2 -/run/httpd
 ReadWritePaths=-/run/nginx -/www/server/nginx/client_body_temp -/www/server/nginx/proxy_temp -/www/server/nginx/fastcgi_temp -/www/server/nginx/uwsgi_temp -/www/server/nginx/scgi_temp
+ReadWritePaths=-/www/server/nginx/proxy_temp_dir -/www/server/nginx/proxy_cache_dir -/www/server/nginx/fastcgi_cache_dir
 ReadWritePaths=-/usr/local/nginx -/usr/local/openresty/nginx -/www/server/openresty/nginx -/opt/nginx -/var/tmp
 ReadWritePaths=-/etc/nginx -/etc/apache2 -/etc/httpd -/usr/local/nginx/conf -/usr/local/openresty/nginx/conf -/opt/nginx/conf
 ReadWritePaths=-/www/server/panel/vhost -/www/server/nginx/conf -/www/server/apache/conf -/opt/1panel -/etc/openresty
@@ -236,6 +238,53 @@ UNIT
 for unit in spug-agent.service spug-agent-helper.socket spug-agent-helper.service; do
     install -m 0644 -o root -g root "$tmp/$unit" "/etc/systemd/system/$unit"
 done
+# Allow the host resolvers used by nginx -T/-t. Never copy arbitrary
+# resolv.conf tokens, networks or systemd directives into the drop-in.
+dns_dir=/etc/systemd/system/spug-agent-helper.service.d
+[ ! -L "$dns_dir" ] && [ ! -L "$dns_dir/dns.conf" ] || fail "unsafe DNS drop-in path"
+if [ -r /etc/resolv.conf ]; then
+    LC_ALL=C awk '
+        function ipv4(ip, a, i) {
+            if (split(ip, a, /[.]/) != 4) return 0
+            for (i = 1; i <= 4; i++)
+                if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0 > 255) return 0
+            return 1
+        }
+        function ipv6(ip, a, n, i, compressed, tail) {
+            if (ip !~ /:/ || ip ~ /:::|::.*::|^:[^:]|[^:]:$/) return 0
+            if (ip ~ /[.]/) {
+                tail = ip
+                sub(/^.*:/, "", tail)
+                if (!ipv4(tail)) return 0
+                split(tail, a, /[.]/)
+                sub(/[^:]+$/, sprintf("%x:%x", a[1]*256+a[2], a[3]*256+a[4]), ip)
+            }
+            # Skip unspecified and loopback addresses, including IPv4-mapped forms.
+            if (ip ~ /^[0:]+1?$/ || tolower(ip) ~ /^[0:]+ffff:(7f[0-9a-f][0-9a-f]:[0-9a-f]+|0+:0+)$/) return 0
+            compressed = sub(/::/, ":", ip)
+            sub(/^:/, "", ip)
+            sub(/:$/, "", ip)
+            n = split(ip, a, ":")
+            if (!n || (compressed ? n >= 8 : n != 8)) return 0
+            for (i = 1; i <= n; i++)
+                if (a[i] !~ /^[0-9a-fA-F]+$/ || length(a[i]) > 4) return 0
+            return 1
+        }
+        $1 == "nameserver" && (NF == 2 || $3 ~ /^[#;]/) && !seen[$2]++ {
+            if (ipv4($2) && $2 !~ /^127[.]/ && $2 != "0.0.0.0") bits = 32
+            else if (ipv6($2)) bits = 128
+            else next
+            if (!printed++) print "[Service]"
+            print "IPAddressAllow=" $2 "/" bits
+        }
+    ' /etc/resolv.conf > "$tmp/dns.conf"
+fi
+if [ -s "$tmp/dns.conf" ]; then
+    install -d -m 0755 -o root -g root "$dns_dir"
+    install -m 0644 -o root -g root "$tmp/dns.conf" "$dns_dir/dns.conf"
+else
+    rm -f "$dns_dir/dns.conf"
+fi
 systemctl daemon-reload
 systemctl enable --now spug-agent-helper.socket
 if systemctl is-active --quiet spug-agent-helper.service; then

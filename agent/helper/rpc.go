@@ -1,5 +1,5 @@
 // Package helper implements the fixed local protocol between the unprivileged
-// agent and the network-isolated Linux service.
+// agent and the network-restricted Linux service.
 package helper
 
 import (
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openspug/spug-agent/agent/discovery"
 	c "github.com/openspug/spug-agent/internal/protocol"
 )
 
@@ -38,23 +39,26 @@ type Params struct {
 	ProbeOnly             bool      `json:"probe_only,omitempty"`
 }
 
+type ProbeError = discovery.ProbeError
+
 // Only public inventory and validation evidence may cross the socket. Never
 // serialize internal discovery objects, file contents or command output.
 type Result struct {
-	Report              c.DiscoveryV2Request `json:"report,omitzero"`
-	Ready               []string             `json:"ready,omitempty"`
-	Status              string               `json:"status,omitempty"`
-	ConfigDigest        string               `json:"config_digest,omitempty"`
-	RecoveryMode        string               `json:"recovery_mode,omitempty"`
-	SnapshotID          string               `json:"snapshot_id,omitempty"`
-	BaselineFingerprint string               `json:"baseline_fingerprint,omitempty"`
-	BaselineSerial      string               `json:"baseline_serial,omitempty"`
-	Fingerprint         string               `json:"fingerprint,omitempty"`
-	Serial              string               `json:"serial,omitempty"`
-	Matched             bool                 `json:"matched"`
-	Expired             bool                 `json:"expired"`
-	ErrorFile           string               `json:"error_file,omitempty"`
-	ErrorLine           int                  `json:"error_line,omitempty"`
+	Report              c.DiscoveryV2Request  `json:"report,omitzero"`
+	Ready               []string              `json:"ready,omitempty"`
+	ProbeErrors         map[string]ProbeError `json:"probe_errors,omitempty"`
+	Status              string                `json:"status,omitempty"`
+	ConfigDigest        string                `json:"config_digest,omitempty"`
+	RecoveryMode        string                `json:"recovery_mode,omitempty"`
+	SnapshotID          string                `json:"snapshot_id,omitempty"`
+	BaselineFingerprint string                `json:"baseline_fingerprint,omitempty"`
+	BaselineSerial      string                `json:"baseline_serial,omitempty"`
+	Fingerprint         string                `json:"fingerprint,omitempty"`
+	Serial              string                `json:"serial,omitempty"`
+	Matched             bool                  `json:"matched"`
+	Expired             bool                  `json:"expired"`
+	ErrorFile           string                `json:"error_file,omitempty"`
+	ErrorLine           int                   `json:"error_line,omitempty"`
 }
 
 type request struct {

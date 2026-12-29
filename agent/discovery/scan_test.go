@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -96,7 +97,7 @@ func TestPanelExpiredRecovery(t *testing.T) {
 	inv := Scan(root)
 	site := find(t, inv, host)
 	i := inv.Instances[site.InstanceID]
-	if i.MainPID != 0 || i.Config != filepath.Join(root, conf) || i.Binary != exe || !slices.Equal(i.Listeners, []int{443}) {
+	if i.MasterPID != 200 || i.MainPID != 0 || i.Config != filepath.Join(root, conf) || i.Binary != exe || !slices.Equal(i.Listeners, []int{443}) {
 		t.Fatalf("runtime %+v", i)
 	}
 	if len(inv.Report.Services) != 1 || len(inv.Report.Certificates) != 2 || len(inv.Report.Sites) != 1 || inv.Report.SkippedCount != 0 {
@@ -116,6 +117,22 @@ func TestPanelExpiredRecovery(t *testing.T) {
 		if strings.Contains(string(raw), s) {
 			t.Fatalf("leak or invented name %q", s)
 		}
+	}
+}
+
+func TestMissingPanelApache(t *testing.T) {
+	root, err := os.OpenRoot("/")
+	check(t, err)
+	defer root.Close()
+	s := scanner{root: "/", fs: root, skips: map[ProbeError]int{}, failures: map[string]bool{}, seen: map[string]bool{}}
+	s.Instances = map[string]Instance{}
+	if s.binary("/www/server/apache/bin/apachectl", "/www/server/apache/bin/httpd") != "" {
+		t.Skip("Baota Apache is installed")
+	}
+	stub := put(t, t.TempDir(), "www/server/panel/vhost/apache/default.conf", "# template")
+	s.instance(Instance{Type: "apache", Config: stub})
+	if len(s.Report.Services) != 0 || len(s.Instances) != 0 {
+		t.Fatal("registered uninstalled Apache", s.Report.Services)
 	}
 }
 
@@ -298,14 +315,14 @@ func TestUntrustedRuntimePaths(t *testing.T) {
 			t.Fatal("probe accepted", path)
 		}
 	}
-	s := scanner{root: "/", skips: map[string]int{}, failures: map[string]bool{}}
+	s := scanner{root: "/", skips: map[ProbeError]int{}, failures: map[string]bool{}}
 	path := put(t, t.TempDir(), "nginx.conf", "server { server_name untrusted.example.com; }")
 	check(t, os.Chmod(path, 0666))
 	if s.trusted(path) {
 		t.Fatal("user-writable config accepted for execution")
 	}
 	p := parser{scanner: &s}
-	if nodes, ok := p.file(path); ok || len(nodes) != 0 || s.skips["UNTRUSTED_CONFIG"] != 1 {
+	if nodes, ok := p.file(path); ok || len(nodes) != 0 || s.skips[ProbeError{Code: "UNTRUSTED_CONFIG"}] != 1 {
 		t.Fatal("user-writable include accepted", nodes, s.skips)
 	}
 }
@@ -381,11 +398,11 @@ func TestProbeFailuresBoundedAndSanitized(t *testing.T) {
 	for msg, want := range map[string]string{
 		"mkdir() /private/client_body_temp failed (30: Read-only file system)": "CONFIG_TEST_ROFS",
 		"open /secret/server.log (13: Permission denied)":                      "CONFIG_TEST_ROFS",
-		"host not found in upstream private.example.com":                       "CONFIG_TEST_DNS_BLOCKED",
+		"host not found in upstream private.example.com":                       "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND",
 		"socket() failed: Address family not supported by protocol":            "CONFIG_TEST_DNS_BLOCKED",
 		"invalid configuration PRIVATE KEY":                                    "CONFIG_TEST_FAILED",
 	} {
-		if got := probeFailure([]byte(msg)); got != want {
+		if got := ConfigTestFailure([]byte(msg), nil).Code; got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}
@@ -395,8 +412,63 @@ func TestProbeFailuresBoundedAndSanitized(t *testing.T) {
 			t.Fatal(n, err)
 		}
 	}
-	if len(buf.data) != 4096 || probeFailure(buf.data) != "CONFIG_TEST_FAILED" {
+	if len(buf.data) != 4096 || ConfigTestFailure(buf.data, nil).Code != "CONFIG_TEST_FAILED" {
 		t.Fatal("stderr beyond limit retained or used")
+	}
+}
+
+func TestProbeFailureEvidence(t *testing.T) {
+	const msg = `nginx: [emerg] host not found in upstream "laoyouji-api.longzai.net.cn" in /www/server/panel/vhost/nginx/proxy/huamu-portal.yanglaoguanjia.cn/83d34c6a_huamu-portal.yanglaoguanjia.cn.conf:6`
+	want := ProbeError{Code: "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND", ErrorFile: "83d34c6a_huamu-portal.yanglaoguanjia.cn.conf", ErrorLine: 6, ErrorTarget: "laoyouji-api.longzai.net.cn"}
+	if got := ConfigTestFailure([]byte(msg), nil); got != want {
+		t.Fatal(got)
+	}
+	if got := ConfigTestFailure([]byte(`host not found in upstream "api.example.com:8080"`), nil); got != (ProbeError{Code: want.Code, ErrorTarget: "api.example.com"}) {
+		t.Fatal(got)
+	}
+	if got := ConfigTestFailure([]byte(msg), context.DeadlineExceeded); got != (ProbeError{Code: "CONFIG_TEST_TIMEOUT"}) {
+		t.Fatal(got)
+	}
+	if got := ConfigTestFailure([]byte("Syntax error on line 100000000 of /etc/httpd/httpd.conf: private data"), nil); got != (ProbeError{Code: "CONFIG_TEST_FAILED", ErrorFile: "httpd.conf", ErrorLine: 100000000}) {
+		t.Fatal(got)
+	}
+	for _, invalid := range []string{
+		`host not found in upstream "weird..example" in /secret/file..conf:6`,
+		`host not found in upstream "api.example.com:http"`,
+		`host not found in upstream "user:password@example.com:8080"`,
+		`host not found in upstream "user:password@example.com" in /secret/site.conf:100000001`,
+		`host not found in upstream "https://secret.example.com/api" in /tmp/.hidden:10`,
+	} {
+		if got := ConfigTestFailure([]byte(invalid), nil); got != (ProbeError{Code: want.Code}) {
+			t.Fatalf("unsafe diagnostic: %+v", got)
+		}
+	}
+	s := scanner{Inventory: Inventory{ProbeErrors: map[string]ProbeError{}}, skips: map[ProbeError]int{}}
+	s.failedProbe("nginx", want)
+	s.failedProbe("nginx", want)
+	other := want
+	other.ErrorLine++
+	s.failedProbe("nginx", other)
+	other.ErrorTarget = "another.example.com"
+	s.failedProbe("nginx", other)
+	if s.ProbeErrors["nginx"] != want || s.Report.SkippedCount != 4 || len(s.skips) != 3 || s.skips[want] != 2 {
+		t.Fatal(s.ProbeErrors, s.skips)
+	}
+}
+
+func TestNginxMasterProcessTitle(t *testing.T) {
+	for title, master := range map[string]bool{
+		"nginx: master process /www/server/nginx/sbin/nginx": true,
+		"openresty: master process /usr/sbin/openresty":      true,
+		"nginx: worker process":                              false,
+		"nginx: cache manager process":                       false,
+		"nginx -t -c nginx.conf":                             false,
+		"other: nginx: master process nginx":                 false,
+		"nginx: master process nginx: worker process":        false,
+	} {
+		if nginxMasterTitle([]byte(title)) != master {
+			t.Errorf("unexpected process classification %q", title)
+		}
 	}
 }
 

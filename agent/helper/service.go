@@ -137,6 +137,17 @@ func (s *service) config() (config, error) {
 var localID = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}$`)
 var hookName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
+func inspectInstances(inv discovery.Inventory) Result {
+	out := Result{Report: inv.Report, ProbeErrors: inv.ProbeErrors}
+	for _, i := range inv.Instances {
+		if i.Ready && !slices.Contains(out.Ready, i.Type) {
+			out.Ready = append(out.Ready, i.Type)
+		}
+	}
+	slices.Sort(out.Ready)
+	return out
+}
+
 func (s *service) dispatch(method string, p Params) (Result, error) {
 	var out Result
 	cfg, err := s.config()
@@ -193,14 +204,7 @@ func (s *service) dispatch(method string, p Params) (Result, error) {
 	}
 	inv := discovery.Scan(s.root)
 	if method == "inspect_instances" {
-		out.Report = inv.Report
-		for _, i := range inv.Instances {
-			if i.Ready && !slices.Contains(out.Ready, i.Type) {
-				out.Ready = append(out.Ready, i.Type)
-			}
-		}
-		slices.Sort(out.Ready)
-		return out, nil
+		return inspectInstances(inv), nil
 	}
 
 	v, found := inv.Vhosts[p.LocalVhostID]

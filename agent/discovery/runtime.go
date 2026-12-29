@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,6 +72,29 @@ func (s *scanner) trustedProcess(dir, exe string) bool {
 	return false
 }
 
+func nginxMasterTitle(raw []byte) bool {
+	return !bytes.Contains(raw, []byte("worker process")) &&
+		(bytes.HasPrefix(raw, []byte("nginx: master process ")) || bytes.HasPrefix(raw, []byte("openresty: master process ")))
+}
+
+// VerifiedNginxMaster rechecks the live process immediately before signaling.
+// Neither a cached PID nor a process title alone proves identity.
+func (i Instance) VerifiedNginxMaster() bool {
+	if runtime.GOOS != "linux" || i.Type != "nginx" || i.MasterPID <= 0 || !program.MatchString(i.Binary) ||
+		(filepath.Base(i.Binary) != "nginx" && filepath.Base(i.Binary) != "openresty") {
+		return false
+	}
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	s := scanner{root: "/", fs: root}
+	dir := filepath.Join("/proc", strconv.Itoa(i.MasterPID))
+	raw, err := s.read(filepath.Join(dir, "cmdline"), 65536)
+	return err == nil && nginxMasterTitle(raw) && s.trustedProcess(dir, i.Binary)
+}
+
 func (s *scanner) binary(paths ...string) string {
 	for _, path := range paths {
 		if path == "" {
@@ -97,27 +121,65 @@ func (b *output) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func probeFailure(stderr []byte) string {
+var (
+	nginxError   = regexp.MustCompile(`(?:^|[[:space:]])(?:/[^/[:space:]:]+)*/([A-Za-z0-9_][A-Za-z0-9_.-]{0,254}):([1-9][0-9]{0,8})(?:[[:space:]]|$)`)
+	apacheError  = regexp.MustCompile(`line ([1-9][0-9]{0,8}) of (?:/[^/[:space:]:]+)*/([A-Za-z0-9_][A-Za-z0-9_.-]{0,254}):`)
+	upstreamHost = regexp.MustCompile(`(?i)host not found in upstream "([^"]+)"`)
+)
+
+// ConfigTestFailure returns only validated, public evidence. Never forward
+// stderr, full configuration paths, URLs or arbitrary quoted text.
+func ConfigTestFailure(stderr []byte, err error) ProbeError {
+	failure := ProbeError{Code: "CONFIG_TEST_FAILED"}
+	if err == context.DeadlineExceeded {
+		failure.Code = "CONFIG_TEST_TIMEOUT"
+		return failure
+	}
+	var file string
+	var line int
+	if m := nginxError.FindSubmatch(stderr); m != nil {
+		file = string(m[1])
+		line, _ = strconv.Atoi(string(m[2]))
+	} else if m := apacheError.FindSubmatch(stderr); m != nil {
+		file = string(m[2])
+		line, _ = strconv.Atoi(string(m[1]))
+	}
+	if c.ValidDiagnosticLocation(file, line, "") {
+		failure.ErrorFile, failure.ErrorLine = file, line
+	}
 	msg := strings.ToLower(string(stderr))
 	switch {
-	case strings.Contains(msg, "host not found in upstream"), strings.Contains(msg, "address family not supported"),
+	case strings.Contains(msg, "host not found in upstream"):
+		failure.Code = "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND"
+		if m := upstreamHost.FindSubmatch(stderr); m != nil {
+			target := string(m[1])
+			if host, port, err := net.SplitHostPort(target); err == nil {
+				if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+					return failure
+				}
+				target = host
+			}
+			if c.ValidDiagnosticLocation("", 0, target) {
+				failure.ErrorTarget = target
+			}
+		}
+	case strings.Contains(msg, "address family not supported"),
 		strings.Contains(msg, "temporary failure in name resolution"), strings.Contains(msg, "name or service not known"):
-		return "CONFIG_TEST_DNS_BLOCKED"
+		failure.Code = "CONFIG_TEST_DNS_BLOCKED"
 	case strings.Contains(msg, "read-only file system"), strings.Contains(msg, "permission denied") &&
 		(strings.Contains(msg, "mkdir()") || strings.Contains(msg, "_temp") || strings.Contains(msg, "/tmp/") ||
 			strings.Contains(msg, ".log") || strings.Contains(msg, "/log") || strings.Contains(msg, ".pid")):
-		return "CONFIG_TEST_ROFS"
+		failure.Code = "CONFIG_TEST_ROFS"
 	}
-	return "CONFIG_TEST_FAILED"
+	return failure
 }
 
 // No shell, no inherited credentials, no executables from scan images.
-// On failure return only a fixed diagnostic, never raw command output.
-func (s *scanner) probe(bin string, args ...string) (string, string) {
+func (s *scanner) probe(bin string, args ...string) (string, ProbeError) {
 	if s.root != "/" || runtime.GOOS != "linux" || !program.MatchString(bin) || !s.trusted(bin) {
-		return "", "CONFIG_TEST_FAILED"
+		return "", ProbeError{Code: "CONFIG_TEST_FAILED"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = "/"
@@ -126,26 +188,25 @@ func (s *scanner) probe(bin string, args ...string) (string, string) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", probeFailure(stderr.data)
+		return "", ConfigTestFailure(stderr.data, ctx.Err())
 	}
 	if len(stdout.data) == stdout.limit {
 		// A large config dump still passed the test. Only use complete lines.
 		if args[0] != "-T" && args[0] != "-S" {
-			return "", "CONFIG_TEST_FAILED"
+			return "", ProbeError{Code: "CONFIG_TEST_FAILED"}
 		}
 		stdout.data = stdout.data[:bytes.LastIndexByte(stdout.data, '\n')+1]
 	}
 	if args[0] == "-V" {
 		// Nginx prints build flags to stderr even on success.
-		return string(stdout.data) + " " + string(stderr.data), ""
+		return string(stdout.data) + " " + string(stderr.data), ProbeError{}
 	}
-	return string(stdout.data), ""
+	return string(stdout.data), ProbeError{}
 }
 
 func (s *scanner) sockets() map[string]int {
 	sockets := map[string]int{}
-	// PrivateNetwork gives the helper an empty network namespace. PID 1
-	// exposes host socket metadata without opening a network socket.
+	// Read socket metadata without opening a network socket.
 	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6", "/proc/1/net/tcp", "/proc/1/net/tcp6"} {
 		raw, err := s.read(s.absolute(file), 4<<20)
 		if err != nil {
@@ -224,7 +285,8 @@ func (s *scanner) running() []Instance {
 			continue
 		}
 		args := strings.Fields(string(bytes.ReplaceAll(raw, []byte{0}, []byte{' '})))
-		if kind == "nginx" && strings.Contains(string(raw), "worker process") {
+		if kind == "nginx" && !nginxMasterTitle(raw) && (bytes.Contains(raw, []byte("worker process")) ||
+			bytes.HasPrefix(raw, []byte("nginx:")) || bytes.HasPrefix(raw, []byte("openresty:"))) {
 			continue
 		}
 		if s.root == "/" && (!s.trustedProcess(dir, exe) || kind != "postfix" && kind != "dovecot" && !program.MatchString(exe)) {
@@ -288,7 +350,7 @@ func (s *scanner) running() []Instance {
 				i.Listeners = append(i.Listeners, port)
 			}
 		}
-		i.MainPID = id
+		i.MasterPID = id
 		instances = append(instances, i)
 	}
 	slices.SortStableFunc(instances, func(a, b Instance) int { return len(b.Listeners) - len(a.Listeners) })
@@ -337,11 +399,10 @@ func (s *scanner) identify(i *Instance) {
 	case "dovecot":
 		i.Binary = s.binary("/usr/bin/doveconf")
 	}
-	pid := i.MainPID
-	i.MainPID = 0
+	pid := i.MasterPID
 	if pid > 0 {
 		systemctl := s.binary("/usr/bin/systemctl", "/bin/systemctl")
-		if value, code := s.probe(systemctl, "show", i.Unit+".service", "-p", "MainPID", "--value"); code == "" && strings.TrimSpace(value) == strconv.Itoa(pid) {
+		if value, failure := s.probe(systemctl, "show", i.Unit+".service", "-p", "MainPID", "--value"); failure.Code == "" && strings.TrimSpace(value) == strconv.Itoa(pid) {
 			i.MainPID = pid
 			i.ReloadStrategy = "systemd"
 		}
@@ -358,9 +419,20 @@ func (s *scanner) instance(i Instance) {
 	if _, ok := s.Instances[i.ID]; ok {
 		return
 	}
-	running := i.MainPID > 0
+	running := i.MasterPID > 0
 	s.identify(&i)
 	svc := c.DiscoveredService{Type: i.Type, InstanceID: i.ID, InstallKind: install(i.Config)}
+	// Panel templates alone are not installed services. A 1Panel container
+	// can expose live vhosts through a bind mount without a host binary.
+	missing := s.root == "/" && !running && i.Binary == ""
+	if missing && svc.InstallKind != "1panel" {
+		return
+	}
+	before := len(s.Report.Sites)
+	s.parse(i, i.Config)
+	if missing && len(s.Report.Sites) == before {
+		return
+	}
 	if data, err := s.read(i.Config, 4<<20); err == nil {
 		svc.ConfigDigest = digest(data)
 	}
@@ -368,38 +440,38 @@ func (s *scanner) instance(i Instance) {
 		svc.InstallKind = "openresty"
 	}
 	s.Report.Services = append(s.Report.Services, svc)
-	s.parse(i, i.Config)
 	var extra []string
 	var adapted string
 	if s.root == "/" && s.trusted(i.Config) && s.trusted(i.Binary) && (running || configType(i.Config) == i.Type) {
-		var out, code string
+		var out string
+		var failure ProbeError
 		switch i.Type {
 		case "nginx":
 			args := []string{"-T", "-c", i.Config}
 			if i.Prefix != "" && s.trusted(i.Prefix) {
 				args = append(args, "-p", i.Prefix)
 			}
-			out, code = s.probe(i.Binary, args...)
+			out, failure = s.probe(i.Binary, args...)
 			for _, line := range strings.Split(out, "\n") {
 				if path, ok := strings.CutPrefix(line, "# configuration file /"); ok && strings.HasSuffix(path, ":") {
 					extra = append(extra, "/"+strings.TrimSuffix(path, ":"))
 				}
 			}
 		case "apache":
-			out, code = s.probe(i.Binary, "-S", "-f", i.Config)
+			out, failure = s.probe(i.Binary, "-S", "-f", i.Config)
 			for _, m := range apacheFile.FindAllStringSubmatch(out, -1) {
 				extra = append(extra, m[1])
 			}
 		case "caddy":
-			adapted, code = s.probe(i.Binary, "adapt", "--config", i.Config)
+			adapted, failure = s.probe(i.Binary, "adapt", "--config", i.Config)
 		default:
 			if i.MainPID <= 0 {
-				code = "CONFIG_TEST_FAILED"
+				failure.Code = "CONFIG_TEST_FAILED"
 			}
 		}
-		i.Ready = code == ""
+		i.Ready = failure.Code == ""
 		if !i.Ready {
-			s.skip(code, i.Config)
+			s.failedProbe(i.Type, failure)
 		}
 	}
 	s.Instances[i.ID] = i

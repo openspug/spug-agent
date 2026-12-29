@@ -22,10 +22,80 @@ func TestHelperUnit(t *testing.T) {
 	if !strings.Contains(read(t, "install.sh"), "spug-agent-helper.service\" <<'UNIT'\n"+unit+"UNIT\n") {
 		t.Fatal("installer and packaged unit differ")
 	}
-	for _, line := range []string{"PrivateNetwork=true", "RestrictAddressFamilies=AF_UNIX", "NoNewPrivileges=true", "ProtectHome=true", "ProtectSystem=strict"} {
+	if strings.Contains(unit, "PrivateNetwork=") || strings.Contains(unit, "/www/server/nginx/sbin") || strings.Contains(unit, "-/www/server/nginx ") {
+		t.Fatal("helper must share host DNS without making Baota binaries writable")
+	}
+	for _, line := range []string{
+		"User=root", "Group=root", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+		"IPAddressDeny=any", "IPAddressAllow=127.0.0.0/8 ::1/128",
+		"CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL",
+		"NoNewPrivileges=true", "PrivateTmp=true", "ProtectHome=true", "ProtectSystem=strict",
+		"ProtectKernelTunables=true", "ProtectKernelModules=true", "ProtectControlGroups=true",
+		"RestrictSUIDSGID=true", "LockPersonality=true", "UMask=0077",
+		"ReadWritePaths=-/www/server/nginx/proxy_temp_dir -/www/server/nginx/proxy_cache_dir -/www/server/nginx/fastcgi_cache_dir",
+	} {
 		if !strings.Contains(unit, "\n"+line+"\n") {
 			t.Errorf("missing %s", line)
 		}
+	}
+	socket := read(t, "spug-agent-helper.socket")
+	if !strings.Contains(socket, "\nSocketUser=spug-agent\n") || !strings.Contains(socket, "\nSocketMode=0600\n") {
+		t.Fatal("helper socket permissions changed")
+	}
+}
+
+func TestDNSDropIn(t *testing.T) {
+	_, script, found := strings.Cut(read(t, "install.sh"), "dns_dir=/etc/systemd/system/spug-agent-helper.service.d")
+	script, _, end := strings.Cut(script, "systemctl daemon-reload")
+	if !found || !end {
+		t.Fatal("DNS installer section missing")
+	}
+	script = `set -eu
+tmp=.
+dns_dir=helper.d
+install() {
+    if [ "$1" = -d ]; then mkdir -p "$8"; else cp "$7" "$8"; fi
+}
+` + strings.ReplaceAll(script, "/etc/resolv.conf", "./resolv.conf")
+	dir := t.TempDir()
+	apply := func(config string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "resolv.conf"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-s")
+		cmd.Dir, cmd.Stdin = dir, strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	servers := `# nameserver 10.0.0.1
+nameserver 100.100.2.136 # Cloud resolver
+nameserver 1.2.3.4 IPAddressAllow=any
+`
+	for _, ip := range strings.Fields(`
+		100.100.2.136 2001:db8::53 2001:db8:0:0:0:0:0:a ::ffff:192.0.2.3 1::
+		127.0.0.53 ::1 0:0:0:0:0:0:0:0001 ::ffff:127.0.0.1 ::FFFF:7f00:35
+		1.2.3 256.2.3.4 01.02.03.04 1.2.3.4/0 1.2.3.4#invalid any
+		:123:456 2001:db8:1 12345::1 1:2:3:4:5:6:7:8:9 1:2:3::4:5:6:7:8
+		a::b::c :::123 ::ffff:1.2.3.999 ::1%eth0 ::/0 1::/32
+	`) {
+		servers += "nameserver " + ip + "\n"
+	}
+	apply(servers)
+	path := filepath.Join(dir, "helper.d", "dns.conf")
+	if got := read(t, path); got != `[Service]
+IPAddressAllow=100.100.2.136/32
+IPAddressAllow=2001:db8::53/128
+IPAddressAllow=2001:db8:0:0:0:0:0:a/128
+IPAddressAllow=::ffff:192.0.2.3/128
+IPAddressAllow=1::/128
+` {
+		t.Fatalf("unexpected DNS allowlist %q", got)
+	}
+	apply("nameserver 127.0.0.53\nnameserver ::1\n")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("stale DNS allowlist")
 	}
 }
 

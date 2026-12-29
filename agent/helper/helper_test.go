@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"go/parser"
+	"go/token"
 	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,7 +25,28 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/openspug/spug-agent/agent/discovery"
+	c "github.com/openspug/spug-agent/internal/protocol"
 )
+
+func TestHelperDoesNotImportHTTP(t *testing.T) {
+	for _, dir := range []string{".", "../../cmd/spug-agent-helper"} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("missing helper sources in %s: %v", dir, err)
+		}
+		for _, name := range files {
+			file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, imp := range file.Imports {
+				if path, _ := strconv.Unquote(imp.Path.Value); path == "net/http" || strings.HasPrefix(path, "net/http/") {
+					t.Errorf("unexpected HTTP import %s in %s", path, name)
+				}
+			}
+		}
+	}
+}
 
 const nginxVhost = `server {
     listen 80;
@@ -232,6 +256,21 @@ func TestReadonlyAndSocketBoundary(t *testing.T) {
 	}
 }
 
+func TestInspectReadyBaotaWithBrokenStoppedNginx(t *testing.T) {
+	diag := c.DiscoveryDiagnostic{Code: "CONFIG_TEST_FAILED", Count: 1, ErrorFile: "nginx.conf", ErrorLine: 8}
+	out := inspectInstances(discovery.Inventory{
+		Instances: map[string]discovery.Instance{
+			"baota":    {Type: "nginx", Config: "/www/server/nginx/conf/nginx.conf", MasterPID: 123, Ready: true},
+			"standard": {Type: "nginx", Config: "/etc/nginx/nginx.conf"},
+		},
+		ProbeErrors: map[string]ProbeError{"nginx": {Code: diag.Code, ErrorFile: diag.ErrorFile, ErrorLine: diag.ErrorLine}},
+		Report:      c.DiscoveryV2Request{Diagnostics: []c.DiscoveryDiagnostic{diag}},
+	})
+	if !slices.Equal(out.Ready, []string{"nginx"}) || out.ProbeErrors["nginx"].Code != diag.Code || !slices.Contains(out.Report.Diagnostics, diag) {
+		t.Fatal(out)
+	}
+}
+
 func TestLegacyPolicyDefaultsToReadonly(t *testing.T) {
 	f := setup(t, nginxVhost, false)
 	f.write("etc/spug/agent.yaml", "discover_unmanaged_enabled: true\nbindings: {}\n", 0640)
@@ -422,9 +461,16 @@ func TestHTTPOnlyAndConfigFailure(t *testing.T) {
 
 func TestTrustAndReloadStrategy(t *testing.T) {
 	f := setup(t, nginxVhost, false)
-	i := discovery.Instance{Unit: "nginx", Type: "nginx", MainPID: 41, Config: filepath.Join(f.root, f.path)}
+	i := discovery.Instance{Unit: "nginx", Type: "nginx", MainPID: 41, MasterPID: 41, Config: filepath.Join(f.root, f.path)}
 	if err := f.action(i, true, &Result{}); err != nil || !slices.Equal(f.calls, []string{f.root + "/usr/bin/systemctl reload nginx.service"}) {
 		t.Fatal(err, f.calls)
+	}
+	i.MainPID, i.Binary = 0, filepath.Join(f.root, "www/server/nginx/sbin/nginx")
+	if i.VerifiedNginxMaster() {
+		t.Fatal("accepted a non-host binary for SIGHUP")
+	}
+	if err := f.action(i, true, &Result{}); err != nil || len(f.calls) != 2 || f.calls[1] != i.Binary+" -s reload -c "+i.Config {
+		t.Fatal("expected binary fallback without a verified master", err, f.calls)
 	}
 	_, other := pair(t, false)
 	f.write("etc/old.key", other, 0600)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -47,8 +48,61 @@ func (a *client) inspect(ctx context.Context) {
 		fmt.Fprintf(os.Stderr, "spug-agent-helper inspect_instances failed (%s)\n", inspectError(err))
 		return
 	}
+	// Only blame the helper's DNS policy if the host can resolve the same name.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for kind, probe := range inv.ProbeErrors {
+		if probe.Code != "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND" || probe.ErrorTarget == "" ||
+			!c.ValidDiagnosticLocation(probe.ErrorFile, probe.ErrorLine, probe.ErrorTarget) {
+			continue
+		}
+		if hosts, err := net.DefaultResolver.LookupHost(ctx, probe.ErrorTarget); err == nil && len(hosts) > 0 {
+			for i, d := range inv.Report.Diagnostics {
+				if d.Code == probe.Code && d.ErrorTarget == probe.ErrorTarget {
+					inv.Report.Diagnostics[i].Code = "CONFIG_TEST_DNS_BLOCKED"
+				}
+			}
+			probe.Code = "CONFIG_TEST_DNS_BLOCKED"
+			inv.ProbeErrors[kind] = probe
+		}
+	}
 	a.inventory = &inv
 	a.fallbackServices = nil
+}
+
+func inventoryReady(inv *helper.Result) bool {
+	if inv == nil || len(inv.ProbeErrors) > 0 {
+		return false
+	}
+	for _, service := range inv.Report.Services {
+		if !slices.Contains(inv.Ready, service.Type) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *client) heartbeatV2(ctx context.Context, cfg config) (bool, error) {
+	caps, detail := capabilityReport(cfg, a.inventory, a.fallbackServices...)
+	in := c.HeartbeatV2Request{HeartbeatRequest: c.HeartbeatRequest{AgentVersion: version, Capabilities: caps}, AgentMode: cfg.Mode, CapabilitiesDetail: detail}
+	for _, r := range a.drift {
+		if r.Status != "repaired" || cfg.Mode == "managed" && !a.readonly {
+			in.DriftReports = append(in.DriftReports, r)
+		}
+	}
+	var hb c.HeartbeatV2Response
+	if err := a.post(ctx, "v2/heartbeat", in, &hb); err != nil {
+		return false, err
+	}
+	if hb.AgentMode != "managed" && hb.AgentMode != "readonly" {
+		return false, invalidConfig
+	}
+	a.v2 = true
+	a.drift = nil
+	a.lastHeartbeat = hb.HeartbeatResponse
+	a.nextHeartbeat = time.Now().Add(30 * time.Second)
+	a.discoverEnabled = hb.DiscoverEnabled
+	return hb.RescanRequested, nil
 }
 
 // Only a missing V2 heartbeat selects V1. A signature, authorization or
@@ -61,13 +115,18 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 		report = scanSites(a.scanRoot, cfg).Report
 		a.fallbackServices = report.Services
 	}
+	refresh := func() {
+		a.inspect(ctx)
+		if a.inventory == nil && scanDue {
+			fallback()
+		}
+		refreshed = true
+	}
 	if once || !time.Now().Before(a.nextHeartbeat) || a.readonly && cfg.Mode == "managed" && a.lastHeartbeat.AgentMode == "managed" {
-		if cfg.Discover && (scanDue || a.inventory == nil) {
-			a.inspect(ctx)
-			if a.inventory == nil && scanDue {
-				fallback()
-			}
-			refreshed = true
+		if cfg.Discover && (scanDue || !inventoryReady(a.inventory)) {
+			refresh()
+			// Clear the previous scan's warnings as soon as the host recovers.
+			scanDue = scanDue || inventoryReady(a.inventory)
 		} else if !cfg.Discover {
 			// An existing binding can still need HTTP-01 for renewal. Check
 			// helper availability without collecting an inventory.
@@ -79,15 +138,8 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 				a.inventory = &helper.Result{}
 			}
 		}
-		caps, detail := capabilityReport(cfg, a.inventory, a.fallbackServices...)
-		in := c.HeartbeatV2Request{HeartbeatRequest: c.HeartbeatRequest{AgentVersion: version, Capabilities: caps}, AgentMode: cfg.Mode, CapabilitiesDetail: detail}
-		for _, r := range a.drift {
-			if r.Status != "repaired" || cfg.Mode == "managed" && !a.readonly {
-				in.DriftReports = append(in.DriftReports, r)
-			}
-		}
-		var hb c.HeartbeatV2Response
-		err := a.post(ctx, "v2/heartbeat", in, &hb)
+		scanDue = scanDue || !a.discoverEnabled
+		rescan, err := a.heartbeatV2(ctx, cfg)
 		if err == apiStatus(404) {
 			a.v2 = false
 			a.nextHeartbeat = time.Time{}
@@ -96,15 +148,16 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 		if err != nil {
 			return err
 		}
-		if hb.AgentMode != "managed" && hb.AgentMode != "readonly" {
-			return invalidConfig
+		if rescan && cfg.Discover && a.discoverEnabled {
+			// Publish the new capabilities before discovery clears the request.
+			// The flag is still set on this response, so do not recurse.
+			scanDue = true
+			refresh()
+			a.nextHeartbeat = time.Time{}
+			if _, err := a.heartbeatV2(ctx, cfg); err != nil {
+				return err
+			}
 		}
-		a.v2 = true
-		a.drift = nil
-		a.lastHeartbeat = hb.HeartbeatResponse
-		a.nextHeartbeat = time.Now().Add(30 * time.Second)
-		scanDue = scanDue || hb.RescanRequested || !a.discoverEnabled
-		a.discoverEnabled = hb.DiscoverEnabled
 	}
 	if !a.v2 {
 		return nil
@@ -116,7 +169,7 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 	}
 	if scanDue {
 		if !refreshed {
-			a.inspect(ctx)
+			refresh()
 		}
 		if a.inventory != nil {
 			report = withHooks(a.inventory.Report, cfg)

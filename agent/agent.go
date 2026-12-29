@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/google/uuid"
 	c "github.com/openspug/spug-agent/internal/protocol"
 )
 
@@ -39,7 +40,7 @@ func Run(ctx context.Context, args []string) error {
 		domain, args = args[0], args[1:]
 	}
 	enrolling := cmd == "enroll" || cmd == "setup"
-	if cmd == "run" || cmd == "rollback" || enrolling {
+	if cmd == "run" || cmd == "rollback" || cmd == "preflight" || enrolling {
 		flags.StringVar(&dir, "state-dir", defaultStateDir, "agent state")
 	}
 	path := defaultConfig
@@ -158,24 +159,15 @@ func Run(ctx context.Context, args []string) error {
 		return nil
 	}
 	cfg, err := readConfig(path)
-	if cmd == "version" || cmd == "preflight" {
+	if cmd == "version" {
 		view := c.AgentView{AgentVersion: BuildVersion, AgentMode: "readonly", OSArch: runtime.GOOS + "/" + runtime.GOARCH, Status: "offline", Capabilities: capabilities(cfg), DiscoveredSites: []c.DiscoveredSite{}}
-
 		if err == nil {
 			view.AgentMode = cfg.Mode
 		}
-		if cmd == "version" {
-			return enc.Encode(view)
-		}
-		if err == nil {
-			a.inspect(ctx)
-			view.Capabilities, view.CapabilitiesDetail = capabilityReport(cfg, a.inventory)
-		}
-		if e := enc.Encode(struct {
-			c.AgentView
-			ConfigOK  bool `json:"config_ok"`
-			HookCount int  `json:"hook_count"`
-		}{view, err == nil, len(cfg.Hooks)}); e != nil {
+		return enc.Encode(view)
+	}
+	if cmd == "preflight" {
+		if e := enc.Encode(a.preflight(ctx, dir, cfg, err == nil)); e != nil {
 			return e
 		}
 		return err
@@ -227,4 +219,52 @@ func Run(ctx context.Context, args []string) error {
 		return err
 	}
 	return errors.New("unknown local binding")
+}
+
+// A local preflight has no control-plane status or heartbeat timestamp.
+type preflightReport struct {
+	Hostname                 string                        `json:"hostname"`
+	OSArch                   string                        `json:"os_arch"`
+	AgentVersion             string                        `json:"agent_version"`
+	AgentMode                string                        `json:"agent_mode"`
+	AgentID                  uuid.UUID                     `json:"agent_id,omitzero"`
+	Enrolled                 bool                          `json:"enrolled"`
+	ConfigOK                 bool                          `json:"config_ok"`
+	DiscoverUnmanagedEnabled bool                          `json:"discover_unmanaged_enabled"`
+	BindingCount             int                           `json:"binding_count"`
+	HookCount                int                           `json:"hook_count"`
+	HelperOK                 bool                          `json:"helper_ok"`
+	Capabilities             []string                      `json:"capabilities"`
+	CapabilitiesDetail       map[string]c.CapabilityDetail `json:"capabilities_detail"`
+	LastDiscoveryStatus      string                        `json:"last_discovery_status"`
+	LastDiscoverySkipped     int                           `json:"last_discovery_skipped"`
+	LastDiscoveryDiagnostics []c.DiscoveryDiagnostic       `json:"last_discovery_diagnostics"`
+	DiscoveredSiteCount      int                           `json:"discovered_site_count"`
+}
+
+func (a *client) preflight(ctx context.Context, dir string, cfg config, configOK bool) preflightReport {
+	host, _ := os.Hostname()
+	view := preflightReport{
+		Hostname: host, OSArch: runtime.GOOS + "/" + runtime.GOARCH, AgentVersion: BuildVersion, AgentMode: cfg.Mode,
+		ConfigOK: configOK, DiscoverUnmanagedEnabled: cfg.Discover, BindingCount: len(cfg.Bindings), HookCount: len(cfg.Hooks),
+	}
+	var id identity
+	if loadJSON(filepath.Join(dir, "identity.json"), &id) == nil && id.AgentID != uuid.Nil {
+		view.AgentID, view.Enrolled = id.AgentID, true
+	}
+	if !configOK {
+		return view
+	}
+	a.inspect(ctx)
+	view.Capabilities, view.CapabilitiesDetail = capabilityReport(cfg, a.inventory)
+	view.HelperOK = a.inventory != nil
+	if !view.HelperOK {
+		view.LastDiscoveryStatus, view.LastDiscoverySkipped = "failed", 1
+		view.LastDiscoveryDiagnostics = []c.DiscoveryDiagnostic{{Code: "HELPER_UNAVAILABLE", Count: 1}}
+		return view
+	}
+	report := withHooks(a.inventory.Report, cfg)
+	view.LastDiscoveryStatus, view.LastDiscoverySkipped = report.Status, report.SkippedCount
+	view.LastDiscoveryDiagnostics, view.DiscoveredSiteCount = report.Diagnostics, len(report.Sites)
+	return view
 }

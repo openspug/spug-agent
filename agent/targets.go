@@ -130,6 +130,9 @@ func capabilityReport(cfg config, inventory *helper.Result, fallback ...c.Discov
 			if slices.Contains(inventory.Ready, srv.Type) {
 				d.ConfigTestReady, d.ReloadReady, d.Ready = true, true, true
 				d.AutoTakeoverReady = cfg.Mode == "managed" && (srv.Type == "nginx" || srv.Type == "apache")
+			} else if probe := inventory.ProbeErrors[srv.Type]; probe.Code != "" {
+				d.Reason = probe.Code
+				d.ErrorFile, d.ErrorLine, d.ErrorTarget = probe.ErrorFile, probe.ErrorLine, probe.ErrorTarget
 			}
 			detail[srv.Type] = d
 		}

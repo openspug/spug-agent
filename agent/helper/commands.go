@@ -5,9 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -30,13 +28,11 @@ func run(path string, args ...string) ([]byte, error) {
 	var buf stderr
 	cmd.Stderr = &buf
 	err := cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		return buf, ctx.Err()
+	}
 	return buf, err
 }
-
-var (
-	nginxError  = regexp.MustCompile(`(?:^|[[:space:]])(?:/[^/[:space:]:]+)*/([A-Za-z0-9_][A-Za-z0-9_.-]{0,254}):([1-9][0-9]{0,8})(?:[[:space:]]|$)`)
-	apacheError = regexp.MustCompile(`line ([1-9][0-9]{0,8}) of (?:/[^/[:space:]:]+)*/([A-Za-z0-9_][A-Za-z0-9_.-]{0,254}):`)
-)
 
 func (s *service) systemctl() string {
 	for _, rel := range []string{"usr/bin/systemctl", "bin/systemctl"} {
@@ -117,6 +113,12 @@ func (s *service) action(i discovery.Instance, reload bool, out *Result) error {
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&0111 == 0 || !s.trusted(path) {
 		return failure("UNTRUSTED_PROGRAM")
 	}
+	if reload && i.Type == "nginx" && i.MainPID == 0 && i.MasterPID > 0 && s.root == "/" && i.VerifiedNginxMaster() {
+		if syscall.Kill(i.MasterPID, syscall.SIGHUP) != nil {
+			return failure("RELOAD_FAILED")
+		}
+		return nil
+	}
 	output, err := s.run(path, args...)
 	if err == nil {
 		return nil
@@ -124,12 +126,7 @@ func (s *service) action(i discovery.Instance, reload bool, out *Result) error {
 	if reload {
 		return failure("RELOAD_FAILED")
 	}
-	if m := nginxError.FindSubmatch(output); m != nil {
-		out.ErrorFile = string(m[1])
-		out.ErrorLine, _ = strconv.Atoi(string(m[2]))
-	} else if m := apacheError.FindSubmatch(output); m != nil {
-		out.ErrorFile = string(m[2])
-		out.ErrorLine, _ = strconv.Atoi(string(m[1]))
-	}
-	return failure("CONFIG_TEST_FAILED")
+	probe := discovery.ConfigTestFailure(output, err)
+	out.ErrorFile, out.ErrorLine = probe.ErrorFile, probe.ErrorLine
+	return failure(probe.Code)
 }
