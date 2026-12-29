@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -15,9 +16,65 @@ type node struct {
 	Directive
 	open, close int
 	children    []node
+	incomplete  bool
 }
 
 var malformed = errors.New("unbalanced configuration")
+var quantifier = regexp.MustCompile(`^\{[0-9]+(,[0-9]*)?\}`)
+var luaString = regexp.MustCompile(`^\[=*\[`)
+
+// Embedded scripts are opaque. Count braces outside strings and comments,
+// keeping the complete source span but never interpreting script as config.
+func scriptClose(raw []byte, open int, name string) int {
+	lua, js := strings.HasSuffix(name, "_by_lua_block"), strings.HasPrefix(name, "js_")
+	depth := 1
+	var quote byte
+	for i := open + 1; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '\\':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'' || c == '`' && !lua:
+			quote = c
+		case lua && c == '[':
+			token := luaString.Find(raw[i:])
+			if token == nil {
+				continue
+			}
+			end := bytes.Index(raw[i+len(token):], bytes.ReplaceAll(token, []byte("["), []byte("]")))
+			if end < 0 {
+				return -1
+			}
+			i += 2*len(token) + end - 1
+		case js && bytes.HasPrefix(raw[i:], []byte("/*")):
+			end := bytes.Index(raw[i+2:], []byte("*/"))
+			if end < 0 {
+				return -1
+			}
+			i += end + 3
+		case lua && bytes.HasPrefix(raw[i:], []byte("--")), js && bytes.HasPrefix(raw[i:], []byte("//")), name == "perl_set" && c == '#':
+			if lua && luaString.Match(raw[i+2:]) {
+				i++ // The long comment body uses Lua's long string delimiters.
+				continue
+			}
+			for i < len(raw) && raw[i] != '\n' {
+				i++
+			}
+		case c == '{':
+			depth++
+		case c == '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
 
 // Keep exact source offsets. Quoted values, escapes, comments and ${variables}
 // must never introduce a block boundary or end a directive.
@@ -71,6 +128,13 @@ func parseBlocks(raw []byte, path string, lines bool) ([]node, error) {
 				c = '\n'
 			}
 		case '{':
+			if !lines && len(fields) > 0 && word.Len() > 0 {
+				if q := quantifier.Find(raw[i:]); q != nil {
+					word.Write(q)
+					i += len(q) - 1
+					continue
+				}
+			}
 			if i > 0 && raw[i-1] == '$' || lines && i+1 < len(raw) && raw[i+1] != ' ' && raw[i+1] != '\n' && raw[i+1] != '\r' {
 				if end := bytes.IndexByte(raw[i:], '}'); end >= 0 {
 					if start < 0 {
@@ -110,7 +174,15 @@ func parseBlocks(raw []byte, path string, lines bool) ([]node, error) {
 				}
 				child := &top.children[len(top.children)-1]
 				child.open = i + 1
-				stack = append(stack, child)
+				if !lines && (strings.HasSuffix(n.Name, "_by_lua_block") || n.Name == "perl_set" || strings.HasPrefix(n.Name, "js_")) {
+					i = scriptClose(raw, i, n.Name)
+					if i < 0 {
+						return nil, malformed
+					}
+					child.close, child.End = i, i+1
+				} else {
+					stack = append(stack, child)
+				}
 			}
 		} else if c == '{' {
 			if !lines {
@@ -201,29 +273,26 @@ func parseApache(raw []byte, path string) ([]node, error) {
 
 type parser struct {
 	*scanner
-	inst      Instance
-	files     map[string][]byte
-	active    map[string]bool
-	ordinals  map[string]int
-	total     int
-	untrusted bool
+	inst     Instance
+	files    map[string][]byte
+	active   map[string]bool
+	ordinals map[string]int
+	total    int
 }
 
-func (p *parser) file(path string) []node {
+func (p *parser) file(path string) ([]node, bool) {
 	real, err := p.resolve(path)
 	if err != nil {
 		p.configError(path, err)
-		p.untrusted = true
-		return nil
+		return nil, false
 	}
 	if p.root == "/" && (!p.trusted(real) || !p.trusted(filepath.Dir(path))) {
-		p.untrusted = true
 		p.skip("UNTRUSTED_CONFIG", path)
+		return nil, false
 	}
 	if p.active[real] || len(p.active) >= 32 {
 		p.skip("INCLUDE_LOOP", real)
-		p.untrusted = true
-		return nil
+		return nil, false
 	}
 	p.seen[real] = true
 	p.active[real] = true
@@ -233,16 +302,14 @@ func (p *parser) file(path string) []node {
 		data, err = p.read(real, 4<<20)
 		if err != nil {
 			p.configError(real, err)
-			p.untrusted = true
-			return nil
+			return nil, false
 		}
 		p.files[real] = data
 	}
 	p.total += len(data)
 	if p.total > 32<<20 {
 		p.skip("CONFIG_TOO_LARGE", real)
-		p.untrusted = true
-		return nil
+		return nil, false
 	}
 	var nodes []node
 	if p.inst.Type == "apache" {
@@ -252,8 +319,7 @@ func (p *parser) file(path string) []node {
 	}
 	if err != nil {
 		p.skip("PARSE_ERROR", real)
-		p.untrusted = true
-		return nil
+		return nil, false
 	}
 	return p.expand(nodes)
 }
@@ -292,11 +358,16 @@ func (p *parser) reference(name, path string) string {
 	return paths[0]
 }
 
-func (p *parser) expand(nodes []node) []node {
+// An unresolved include only invalidates its containing blocks. Sibling
+// vhosts remain discoverable, with their original ordinals and offsets.
+func (p *parser) expand(nodes []node) ([]node, bool) {
+	complete := true
 	var out []node
 	for _, n := range nodes {
 		if n.open > 0 {
-			n.children = p.expand(n.children)
+			children, ok := p.expand(n.children)
+			n.children, n.incomplete = children, !ok
+			complete = complete && ok
 		}
 		out = append(out, n)
 		if n.Name != "include" && n.Name != "includeoptional" && !(n.Name == "import" && p.inst.Type == "caddy") {
@@ -304,7 +375,7 @@ func (p *parser) expand(nodes []node) []node {
 		}
 		if len(n.Args) != 1 || strings.Contains(n.Args[0], "$") {
 			p.skip("DYNAMIC_CONFIG_UNSUPPORTED", n.Path)
-			p.untrusted = true
+			complete = false
 			continue
 		}
 		var matches []string
@@ -312,7 +383,7 @@ func (p *parser) expand(nodes []node) []node {
 			rel, err := filepath.Rel(p.root, path)
 			if err != nil || !filepath.IsLocal(rel) {
 				p.configError(path, os.ErrPermission)
-				p.untrusted = true
+				complete = false
 				break
 			}
 			if !strings.ContainsAny(rel, "*?[") {
@@ -323,7 +394,7 @@ func (p *parser) expand(nodes []node) []node {
 					break
 				} else if !os.IsNotExist(e) {
 					p.configError(path, e)
-					p.untrusted = true
+					complete = false
 					break
 				}
 				continue
@@ -331,12 +402,12 @@ func (p *parser) expand(nodes []node) []node {
 			dir := filepath.Dir(path)
 			if p.root == "/" && !strings.ContainsAny(dir, "*?[") && p.exists(dir) && !p.trusted(dir) {
 				p.skip("UNTRUSTED_CONFIG", dir)
-				p.untrusted = true
+				complete = false
 			}
 			matches, err = fs.Glob(p.fs.FS(), rel)
 			if err != nil {
 				p.skip("PARSE_ERROR", n.Path)
-				p.untrusted = true
+				complete = false
 				break
 			}
 			if len(matches) > 0 {
@@ -345,34 +416,36 @@ func (p *parser) expand(nodes []node) []node {
 		}
 		if len(matches) == 0 && n.Name == "include" && !strings.ContainsAny(n.Args[0], "*?[") {
 			p.skip("CONFIG_UNREADABLE", n.Args[0])
+			complete = false
 		}
 		for _, m := range matches {
-			out = append(out, p.file(p.absolute(m))...)
+			included, ok := p.file(p.absolute(m))
+			out = append(out, included...)
+			complete = complete && ok
 		}
 	}
-	return out
+	return out, complete
 }
 
-func (s *scanner) parse(inst Instance, path string) bool {
+func (s *scanner) parse(inst Instance, path string) {
 	p := parser{scanner: s, inst: inst, files: map[string][]byte{}, active: map[string]bool{}, ordinals: map[string]int{}}
 	if inst.Type != "nginx" && inst.Type != "apache" && inst.Type != "caddy" {
 		s.seen[path] = true
 		data, err := s.read(path, 4<<20)
 		if err != nil {
 			s.configError(path, err)
-			return false
+			return
 		}
 		p.files[path] = data
 		p.other(path, data)
-		return s.trusted(path)
+		return
 	}
-	nodes := p.file(path)
+	nodes, _ := p.file(path)
 	if inst.Type == "caddy" {
 		p.caddy(nodes)
-		return !p.untrusted
+		return
 	}
 	p.web(nodes, nil)
-	return !p.untrusted
 }
 
 func certDirective(name string) bool {
@@ -398,6 +471,11 @@ func (p *parser) web(nodes, inherited []node) {
 		case n.Name == "http" || p.inst.Type == "apache" && n.open > 0 && n.Name != "virtualhost":
 			p.web(n.children, defaults)
 		case n.Name == "server" && p.inst.Type == "nginx" && n.open > 0, n.Name == "virtualhost" && p.inst.Type == "apache":
+			if n.incomplete {
+				p.skip("UNREADABLE_VHOST", n.Path)
+				p.localID(Vhost{Path: n.Path, Start: n.Start})
+				continue
+			}
 			p.vhost(n, defaults)
 		}
 	}

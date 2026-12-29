@@ -352,3 +352,78 @@ func TestDiscoveryOptOutKeepsRenewalCapabilities(t *testing.T) {
 	}
 	must(t, a.syncV2(t.Context(), config{Mode: "managed"}, true))
 }
+
+func TestHelperUnavailableWithDetectedNginx(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(root, "nginx.conf"), []byte("http { server { server_name edge.example.com; } }"), 0644))
+	var beats, scans int
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		enc := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/agent/v2/heartbeat":
+			beats++
+			var in c.HeartbeatV2Request
+			must(t, json.NewDecoder(r.Body).Decode(&in))
+			d := in.CapabilitiesDetail["nginx"]
+			if !d.Detected || d.Ready || d.ConfigTestReady || d.ReloadReady || d.AutoTakeoverReady || d.Reason != "HELPER_UNAVAILABLE" || slices.Contains(in.Capabilities, "nginx") {
+				t.Fatal("incorrect helper failure report", in)
+			}
+			enc.Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: "managed"}, DiscoverEnabled: true})
+		case "/agent/v2/discovery":
+			scans++
+			var report c.DiscoveryV2Request
+			must(t, json.NewDecoder(r.Body).Decode(&report))
+			if report.Status != "partial" || len(report.Sites) != 1 || !slices.Contains(report.Diagnostics, c.DiscoveryDiagnostic{Code: "HELPER_UNAVAILABLE", Count: 1}) {
+				t.Fatal(report)
+			}
+			enc.Encode(c.ActionResponse{Status: "accepted"})
+		default:
+			t.Fatal(r.URL.Path)
+		}
+	})
+	a.scanRoot = root
+	a.helperRPC = func(_ context.Context, _ string, _ helper.Params) (helper.Result, error) {
+		return helper.Result{}, fmt.Errorf("socket failure: private data")
+	}
+	cfg := config{Mode: "managed", Discover: true}
+	must(t, a.syncV2(t.Context(), cfg, true))
+	a.nextHeartbeat = time.Time{}
+	must(t, a.syncV2(t.Context(), cfg, false))
+	if beats != 2 || scans != 1 || a.inventory != nil {
+		t.Fatal(beats, scans, a.inventory)
+	}
+}
+
+func TestInspectErrorDoesNotLogRawRPCData(t *testing.T) {
+	for err, want := range map[error]string{
+		fmt.Errorf("UNSAFE_LOCAL_CONFIGURATION"):               "UNSAFE_LOCAL_CONFIGURATION",
+		fmt.Errorf("private path: %w", os.ErrNotExist):         "SOCKET_NOT_FOUND",
+		fmt.Errorf("UNSAFE_LOCAL_CONFIGURATION\nprivate data"): "HELPER_UNAVAILABLE",
+	} {
+		if got := inspectError(err); got != want {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestNginxCapabilityRequiresVerifiedInstance(t *testing.T) {
+	cfg := config{Mode: "managed"}
+	inv := helper.Result{Report: c.DiscoveryV2Request{Services: []c.DiscoveredService{}}}
+	_, detail := capabilityReport(cfg, &inv)
+	if detail["nginx"].Reason != "NOT_DETECTED" {
+		t.Fatal(detail)
+	}
+	inv.Report.Services = []c.DiscoveredService{{Type: "nginx"}}
+	caps, detail := capabilityReport(cfg, &inv)
+	if slices.Contains(caps, "nginx") || detail["nginx"].AutoTakeoverReady || detail["nginx"].Reason != "CONFIG_TEST_OR_RELOAD_UNAVAILABLE" {
+		t.Fatal(caps, detail)
+	}
+	inv.Ready = []string{"nginx"}
+	for _, mode := range []string{"managed", "readonly"} {
+		cfg.Mode = mode
+		caps, detail := capabilityReport(cfg, &inv)
+		if !slices.Contains(caps, "nginx") || !detail["nginx"].Ready || detail["nginx"].AutoTakeoverReady != (mode == "managed") {
+			t.Fatal(mode, caps, detail)
+		}
+	}
+}

@@ -125,7 +125,7 @@ func (s *service) config() (config, error) {
 	if err != nil {
 		return config{}, unsafe
 	}
-	var cfg config
+	cfg := config{Mode: "readonly"}
 	d := yaml.NewDecoder(bytes.NewReader(raw))
 	d.KnownFields(true)
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Mode != "readonly" && cfg.Mode != "managed" {

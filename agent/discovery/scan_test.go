@@ -288,16 +288,115 @@ func TestRuntimePrefixAndHAProxyDirectory(t *testing.T) {
 }
 
 func TestUntrustedRuntimePaths(t *testing.T) {
+	for _, path := range []string{"/www/server/nginx/sbin/nginx", "/usr/local/nginx/sbin/nginx", "/usr/local/openresty/nginx/sbin/nginx", "/www/server/openresty/nginx/sbin/nginx", "/opt/nginx/sbin/nginx", "/sbin/nginx"} {
+		if !program.MatchString(path) {
+			t.Error("probe rejected", path)
+		}
+	}
 	for _, path := range []string{"/tmp/forged/nginx", "/usr/bin/sh", "/usr/sbin/nginx -c /tmp/evil", "/usr/sbin/../bin/nginx", "/proc/123/exe"} {
 		if program.MatchString(path) {
 			t.Fatal("probe accepted", path)
 		}
 	}
-	s := scanner{root: "/"}
+	s := scanner{root: "/", skips: map[string]int{}, failures: map[string]bool{}}
 	path := put(t, t.TempDir(), "nginx.conf", "server { server_name untrusted.example.com; }")
 	check(t, os.Chmod(path, 0666))
 	if s.trusted(path) {
 		t.Fatal("user-writable config accepted for execution")
+	}
+	p := parser{scanner: &s}
+	if nodes, ok := p.file(path); ok || len(nodes) != 0 || s.skips["UNTRUSTED_CONFIG"] != 1 {
+		t.Fatal("user-writable include accepted", nodes, s.skips)
+	}
+}
+
+func TestOpenRestyScriptsAndRegex(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(t, err)
+	const prefix = "/www/server/openresty/nginx"
+	bin := put(t, root, prefix+"/sbin/nginx", "")
+	check(t, os.Chmod(bin, 0755))
+	symlink(t, root, "proc/11/exe", prefix+"/sbin/nginx")
+	put(t, root, "proc/11/cmdline", "nginx: master process "+prefix+"/sbin/nginx")
+	const raw = `http {
+    init_by_lua_block {
+        local table = { [1] = { message = "}" } }
+        -- don't parse this } or this server { server_name bogus.example.com; }
+        local script = [=[ not a block } ]=]
+    }
+    server {
+        server_name real.example.com;
+        rewrite ^/([0-9]{4})/([a-z]{2,})/(x{1,3})/ /abc;
+        access_by_lua_block { if #ngx.var.uri > 0 then ngx.say("{") end }
+        js_content { const obj = {value:'}'} /* } */ }
+        perl_set $var { return {'foo' => 'bar'} }
+        listen 80;
+    }
+    server { server_name second.example.com; }
+}`
+	put(t, root, prefix+"/conf/nginx.conf", raw)
+	inv := Scan(root)
+	v := inv.Vhosts[find(t, inv, "real.example.com").LocalVhostID]
+	find(t, inv, "second.example.com")
+	if len(inv.Instances) != 1 || inv.Instances[v.Site.InstanceID].Binary != bin || len(inv.Vhosts) != 2 || inv.Report.SkippedCount != 0 {
+		t.Fatalf("%+v %+v", inv.Report, inv.Instances)
+	}
+	if len(v.Directives) != 6 || v.Directives[1].Args[0] != "^/([0-9]{4})/([a-z]{2,})/(x{1,3})/" || v.Directives[5].Name != "listen" || raw[v.Close] != '}' {
+		t.Fatalf("wrong directive boundaries: %+v", v)
+	}
+	for _, src := range []string{"server { content_by_lua_block { print(1) }", "server { content_by_lua_block { print('}') }", "server { rewrite /a{2,4} /b }"} {
+		if _, err := parseBlocks([]byte(src), "bad.conf", false); err == nil {
+			t.Errorf("accepted invalid block %q", src)
+		}
+	}
+}
+
+func TestIncludeFailureIsolation(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(t, err)
+	put(t, root, "etc/nginx/nginx.conf", "http { include conf.d/*.conf; }")
+	bin := put(t, root, "sbin/nginx", "")
+	check(t, os.Chmod(bin, 0755))
+	put(t, root, "etc/nginx/conf.d/bad.conf", "server {")
+	put(t, root, "etc/nginx/conf.d/good.conf", "server { server_name safe.example.com; }")
+	inv := Scan(root)
+	site := find(t, inv, "safe.example.com")
+	if len(inv.Report.Diagnostics) != 1 || inv.Report.Diagnostics[0].Code != "PARSE_ERROR" || inv.Instances[site.InstanceID].Binary != bin {
+		t.Fatal(inv.Report, inv.Instances)
+	}
+	put(t, root, "etc/nginx/conf.d/good.conf", "server { server_name blocked.example.com; include missing.inc; } server { server_name safe.example.com; }")
+	inv = Scan(root)
+	safe := find(t, inv, "safe.example.com")
+	if len(inv.Vhosts) != 1 || !slices.Contains(inv.Report.Diagnostics, c.DiscoveryDiagnostic{Code: "UNREADABLE_VHOST", Count: 1}) {
+		t.Fatal(inv.Report)
+	}
+	put(t, root, "etc/nginx/missing.inc", "listen 80;")
+	fixed := Scan(root)
+	if len(fixed.Vhosts) != 2 || find(t, fixed, "safe.example.com").LocalVhostID != safe.LocalVhostID {
+		t.Fatal(fixed.Report)
+	}
+}
+
+func TestProbeFailuresBoundedAndSanitized(t *testing.T) {
+	for msg, want := range map[string]string{
+		"mkdir() /private/client_body_temp failed (30: Read-only file system)": "CONFIG_TEST_ROFS",
+		"open /secret/server.log (13: Permission denied)":                      "CONFIG_TEST_ROFS",
+		"host not found in upstream private.example.com":                       "CONFIG_TEST_DNS_BLOCKED",
+		"socket() failed: Address family not supported by protocol":            "CONFIG_TEST_DNS_BLOCKED",
+		"invalid configuration PRIVATE KEY":                                    "CONFIG_TEST_FAILED",
+	} {
+		if got := probeFailure([]byte(msg)); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	buf := output{limit: 4 << 10}
+	for _, msg := range []string{strings.Repeat("a", 5000), "host not found in upstream"} {
+		if n, err := buf.Write([]byte(msg)); err != nil || n != len(msg) {
+			t.Fatal(n, err)
+		}
+	}
+	if len(buf.data) != 4096 || probeFailure(buf.data) != "CONFIG_TEST_FAILED" {
+		t.Fatal("stderr beyond limit retained or used")
 	}
 }
 

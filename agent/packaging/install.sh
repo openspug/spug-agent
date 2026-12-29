@@ -13,6 +13,8 @@ discover_set=false
 api=${SPUG_API_URL:-https://ssl.spug.dev}
 name=$(hostname)
 prompt=false
+token_file=
+re_enroll=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --discover) DISCOVER=true; discover_set=true ;;
@@ -21,12 +23,17 @@ while [ "$#" -gt 0 ]; do
         --api) [ "$#" -ge 2 ] || fail "missing origin"; api=$2; shift ;;
         --name) [ "$#" -ge 2 ] || fail "missing name"; name=$2; shift ;;
         --token-prompt) prompt=true ;;
+        --token-file) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing token file"; token_file=$2; shift ;;
+        --re-enroll) re_enroll=true ;;
         --help|-h)
             cat <<'USAGE'
 Usage: install.sh [--mode managed|readonly] [--discover|--no-discover]
-                  [--api HTTPS_ORIGIN] [--name HOST] [--token-prompt]
+                  [--api HTTPS_ORIGIN] [--name HOST]
+                  [--token-prompt | --token-file PATH] [--re-enroll]
 Fresh installs default to managed discovery. Upgrades preserve local policy
-unless explicitly changed. --token-prompt also enrolls and starts the agent.
+unless explicitly changed. A token enrolls and starts a new agent.
+Only --re-enroll replaces an existing registration. Use --token-prompt
+or --token-file PATH (0600, owned by spug-agent) with a new token.
 USAGE
             exit 0 ;;
         *) fail "unknown option" ;;
@@ -34,6 +41,8 @@ USAGE
     shift
 done
 case "$MODE" in managed|readonly) ;; *) fail "invalid mode" ;; esac
+[ "$prompt" = false ] || [ -z "$token_file" ] || fail "choose --token-prompt or --token-file"
+[ "$re_enroll" = false ] || [ "$prompt" = true ] || [ -n "$token_file" ] || fail "--re-enroll requires --token-prompt or --token-file"
 
 [ "$(uname -s)" = Linux ] || fail "Linux is required"
 [ "$(id -u)" = 0 ] || fail "run as root (sudo sh)"
@@ -116,7 +125,7 @@ install -d -m 0700 -o root -g root /etc/spug/managed
 # Allow Web workers to traverse to public challenges only. The sticky bit
 # protects the root-owned snapshots directory from the service account.
 install -d -m 1771 -o root -g spug-agent /var/lib/spug-agent
-for path in /var/lib/spug-agent/http01 /var/lib/spug-agent/snapshots /etc/ssl/spug /etc/spug/agent.yaml; do
+for path in /var/lib/spug-agent/http01 /var/lib/spug-agent/snapshots /var/lib/spug-agent/identity.json /var/lib/spug-agent/agent.key /etc/ssl/spug /etc/spug/agent.yaml; do
     [ ! -L "$path" ] || fail "refusing symlink at $path"
 done
 install -d -m 0755 -o spug-agent -g spug-agent /var/lib/spug-agent/http01 /etc/ssl/spug
@@ -132,12 +141,13 @@ if [ ! -f "$config" ]; then
 else
     /usr/local/bin/spug-agent preflight >/dev/null
     awk -v mode="$MODE" -v discover="$DISCOVER" -v m="$mode_set" -v d="$discover_set" '
-        /^agent_mode:/ && m=="true" { print "agent_mode: " mode; foundMode=1; next }
-        /^discover_unmanaged_enabled:/ && d=="true" { print "discover_unmanaged_enabled: " discover; foundDiscovery=1; next }
+        /^agent_mode:/ { foundMode=1; if (m=="true") { print "agent_mode: " mode; next } }
+        /^discover_unmanaged_enabled:/ { foundDiscovery=1; if (d=="true") { print "discover_unmanaged_enabled: " discover; next } }
+        /^\{\}[[:space:]]*$/ { next }
         { print }
         END {
-            if (m=="true" && !foundMode) print "agent_mode: " mode
-            if (d=="true" && !foundDiscovery) print "discover_unmanaged_enabled: " discover
+            if (!foundMode) print "agent_mode: " (m=="true" ? mode : "readonly")
+            if (!foundDiscovery) print "discover_unmanaged_enabled: " (d=="true" ? discover : "false")
         }
     ' "$config" > "$tmp/agent.yaml"
     chmod 0640 "$tmp/agent.yaml"
@@ -181,6 +191,8 @@ ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/etc/spug/managed /etc/ssl/spug /var/lib/spug-agent/snapshots
 ReadWritePaths=-/run/nginx.pid -/run/openresty.pid -/run/apache2 -/run/httpd
+ReadWritePaths=-/run/nginx -/www/server/nginx/client_body_temp -/www/server/nginx/proxy_temp -/www/server/nginx/fastcgi_temp -/www/server/nginx/uwsgi_temp -/www/server/nginx/scgi_temp
+ReadWritePaths=-/usr/local/nginx -/usr/local/openresty/nginx -/www/server/openresty/nginx -/opt/nginx -/var/tmp
 ReadWritePaths=-/etc/nginx -/etc/apache2 -/etc/httpd -/usr/local/nginx/conf -/usr/local/openresty/nginx/conf -/opt/nginx/conf
 ReadWritePaths=-/www/server/panel/vhost -/www/server/nginx/conf -/www/server/apache/conf -/opt/1panel -/etc/openresty
 ReadWritePaths=-/var/log -/var/lib/nginx -/var/cache/nginx -/www/wwwlogs -/www/server/nginx/logs -/usr/local/nginx/logs -/usr/local/openresty/nginx/logs -/opt/nginx/logs
@@ -240,11 +252,51 @@ if [ -f "$rule" ] && [ ! -L "$rule" ]; then
         printf '%s\n' "Review existing reload permissions in $rule" >&2
     fi
 fi
-if [ "$prompt" = true ]; then
-    /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-prompt </dev/tty
+state=/var/lib/spug-agent
+if [ "$re_enroll" = false ] && [ -f "$state/identity.json" ]; then
+    printf '%s\n' "Already enrolled. Updated binaries and /etc/spug/agent.yaml, preserving existing credentials. Use --re-enroll with a new token only to replace this registration."
     systemctl enable --now spug-agent
-elif [ -f /var/lib/spug-agent/identity.json ]; then
-    systemctl try-restart spug-agent
+    systemctl restart spug-agent
+elif [ "$prompt" = true ] || [ -n "$token_file" ]; then
+    if [ "$prompt" = true ]; then
+        [ -r /dev/tty ] && ( : </dev/tty ) 2>/dev/null || fail "no terminal available, use --token-file with a private file owned by spug-agent"
+    elif [ ! -f "$token_file" ] || [ -L "$token_file" ]; then
+        fail "--token-file requires a private regular file owned by spug-agent"
+    fi
+    if [ "$re_enroll" = true ]; then
+        # mktemp creates a root-only directory on the same filesystem.
+        backup=$(mktemp -d "$state/.enrollment.XXXXXXXX")
+        systemctl stop spug-agent.service
+        recover_registration() {
+            # setup saves the new identity before the initial discovery, which
+            # can fail separately. Never undo a completed enrollment.
+            if [ ! -f "$state/identity.json" ]; then
+                for file in agent.key identity.json; do
+                    if [ -f "$backup/$file" ]; then
+                        mv -f "$backup/$file" "$state/"
+                    fi
+                done
+                printf '%s\n' "Re-enrollment failed. Restored previous credentials if present." >&2
+            fi
+            if [ -f "$state/identity.json" ] && [ -f "$state/agent.key" ]; then
+                systemctl enable --now spug-agent
+            fi
+        }
+        trap 'cleanup; recover_registration' EXIT
+        printf 'Previous credentials backed up in %s\n' "$backup"
+        for file in identity.json agent.key; do
+            if [ -f "$state/$file" ]; then
+                mv "$state/$file" "$backup/"
+            fi
+        done
+    fi
+    if [ "$prompt" = true ]; then
+        /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-prompt </dev/tty
+    else
+        /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-file "$token_file"
+    fi
+    trap cleanup EXIT
+    systemctl enable --now spug-agent
 else
     cat <<'EOF'
 Installed spug-agent and spug-agent-helper. To enroll once, run

@@ -232,6 +232,42 @@ func TestReadonlyAndSocketBoundary(t *testing.T) {
 	}
 }
 
+func TestLegacyPolicyDefaultsToReadonly(t *testing.T) {
+	f := setup(t, nginxVhost, false)
+	f.write("etc/spug/agent.yaml", "discover_unmanaged_enabled: true\nbindings: {}\n", 0640)
+	if len(f.call("inspect_instances").Report.Sites) != 2 {
+		t.Fatal("could not inspect legacy installation")
+	}
+	for _, method := range []string{"import_baseline", "ensure_http01_route", "apply_tls_snippet", "reload_instance", "restore_snapshot", "check_drift"} {
+		if _, err := f.dispatch(method, Params{Repair: method == "check_drift"}); err != denied {
+			t.Errorf("%s: %v", method, err)
+		}
+	}
+	f.mode("typo")
+	if _, err := f.config(); err != unsafe {
+		t.Fatal("invalid mode accepted", err)
+	}
+}
+
+func TestPerVhostTrust(t *testing.T) {
+	f := setup(t, nginxVhost, false)
+	const other = "www/server/panel/vhost/nginx/unrelated.conf"
+	f.write(other, "server { server_name other.example.com; }", 0644)
+	if err := os.Chmod(filepath.Join(f.root, other), 0664); err != nil {
+		t.Fatal(err)
+	}
+	f.call("import_baseline")
+	if err := os.Chmod(filepath.Join(f.root, f.path), 0664); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.dispatch("import_baseline", f.params); err != unsafe {
+		t.Fatal("imported group-writable vhost", err)
+	}
+	if _, err := f.dispatch("ensure_http01_route", f.params); err == nil || len(f.calls) != 0 || f.read(f.path) != nginxVhost {
+		t.Fatal("wrote or reloaded untrusted vhost", err, f.calls)
+	}
+}
+
 func TestImportAndRestoreExpired(t *testing.T) {
 	f := setup(t, nginxVhost, true)
 	inspect := f.call("inspect_vhost")

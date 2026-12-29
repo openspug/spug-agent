@@ -72,7 +72,12 @@ func program(name string) string {
 		}
 		return ""
 	}
-	for _, dir := range []string{"/usr/sbin", "/usr/bin", "/sbin", "/bin"} {
+	dirs := []string{"/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+	if name == "nginx" {
+		dirs = append(dirs, "/usr/local/sbin", "/www/server/nginx/sbin", "/usr/local/nginx/sbin",
+			"/usr/local/openresty/nginx/sbin", "/www/server/openresty/nginx/sbin", "/opt/nginx/sbin")
+	}
+	for _, dir := range dirs {
 		p, err := filepath.EvalSymlinks(filepath.Join(dir, name))
 		if err == nil && trustedProgram(p) {
 			return p
@@ -102,9 +107,16 @@ func capabilitiesDetail(cfg config, helperAvailable bool) map[string]c.Capabilit
 	return out
 }
 
-func capabilityReport(cfg config, inventory *helper.Result) ([]string, map[string]c.CapabilityDetail) {
+func capabilityReport(cfg config, inventory *helper.Result, fallback ...c.DiscoveredService) ([]string, map[string]c.CapabilityDetail) {
 	detail := capabilitiesDetail(cfg, inventory != nil)
-	if inventory != nil && inventory.Report.Services != nil {
+	if inventory == nil {
+		// A binary or an unprivileged scan proves detection, not readiness.
+		for kind := range commands {
+			if detail[kind].Detected || slices.ContainsFunc(fallback, func(s c.DiscoveredService) bool { return s.Type == kind }) {
+				detail[kind] = c.CapabilityDetail{Supported: true, Detected: true, Reason: "HELPER_UNAVAILABLE"}
+			}
+		}
+	} else if inventory.Report.Services != nil {
 		// The helper's verified instance list takes precedence over PATH.
 		for kind := range commands {
 			detail[kind] = c.CapabilityDetail{Supported: true}
@@ -122,6 +134,10 @@ func capabilityReport(cfg config, inventory *helper.Result) ([]string, map[strin
 			detail[srv.Type] = d
 		}
 	}
+	return readyCapabilities(detail), detail
+}
+
+func readyCapabilities(detail map[string]c.CapabilityDetail) []string {
 	caps := []string{}
 	for _, name := range []string{"nginx", "apache", "caddy", "haproxy", "postfix", "dovecot", "files_hook"} {
 		d, ok := detail[name]
@@ -141,12 +157,12 @@ func capabilityReport(cfg config, inventory *helper.Result) ([]string, map[strin
 	if detail["http_01"].Ready {
 		caps = append(caps, "auto_takeover", "http_01")
 	}
-	return caps, detail
+	return caps
 }
 
 func capabilities(cfg config) []string {
-	caps, _ := capabilityReport(cfg, nil)
-	return caps
+	// Enrollment and V1 predate the helper and use local program discovery.
+	return readyCapabilities(capabilitiesDetail(cfg, false))
 }
 
 func (systemRunner) Run(ctx context.Context, name string, args ...string) error {

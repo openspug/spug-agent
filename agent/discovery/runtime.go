@@ -25,7 +25,7 @@ var defaults = map[string]string{
 
 // Never execute a path learned solely from a process title, configuration
 // directive or symlink. A trusted path must also identify a known program.
-var program = regexp.MustCompile(`^/(?:usr/(?:local/)?(?:s?bin)/(?:nginx|openresty|apachectl|apache2ctl|apache2|httpd|caddy|postconf|doveconf|haproxy|systemctl)|(?:www/server/nginx|usr/local/openresty/nginx|usr/local/nginx|opt/nginx)/sbin/nginx|www/server/apache/bin/(?:apachectl|httpd)|bin/systemctl)$`)
+var program = regexp.MustCompile(`^/(?:usr/(?:local/)?(?:s?bin)/(?:nginx|openresty|apachectl|apache2ctl|apache2|httpd|caddy|postconf|doveconf|haproxy|systemctl)|(?:(?:www/server/(?:openresty/)?nginx|usr/local/openresty/nginx|usr/local/nginx|opt/nginx)/)?sbin/nginx|www/server/apache/bin/(?:apachectl|httpd)|bin/systemctl)$`)
 
 func (s *scanner) trusted(path string) bool {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -87,30 +87,59 @@ func (s *scanner) binary(paths ...string) string {
 	return ""
 }
 
-type output []byte
+type output struct {
+	data  []byte
+	limit int
+}
 
 func (b *output) Write(data []byte) (int, error) {
-	*b = append(*b, data[:min(len(data), (4<<20)-len(*b))]...)
+	b.data = append(b.data, data[:min(len(data), b.limit-len(b.data))]...)
 	return len(data), nil
 }
 
+func probeFailure(stderr []byte) string {
+	msg := strings.ToLower(string(stderr))
+	switch {
+	case strings.Contains(msg, "host not found in upstream"), strings.Contains(msg, "address family not supported"),
+		strings.Contains(msg, "temporary failure in name resolution"), strings.Contains(msg, "name or service not known"):
+		return "CONFIG_TEST_DNS_BLOCKED"
+	case strings.Contains(msg, "read-only file system"), strings.Contains(msg, "permission denied") &&
+		(strings.Contains(msg, "mkdir()") || strings.Contains(msg, "_temp") || strings.Contains(msg, "/tmp/") ||
+			strings.Contains(msg, ".log") || strings.Contains(msg, "/log") || strings.Contains(msg, ".pid")):
+		return "CONFIG_TEST_ROFS"
+	}
+	return "CONFIG_TEST_FAILED"
+}
+
 // No shell, no inherited credentials, no executables from scan images.
-func (s *scanner) probe(bin string, args ...string) (string, bool) {
+// On failure return only a fixed diagnostic, never raw command output.
+func (s *scanner) probe(bin string, args ...string) (string, string) {
 	if s.root != "/" || runtime.GOOS != "linux" || !program.MatchString(bin) || !s.trusted(bin) {
-		return "", false
+		return "", "CONFIG_TEST_FAILED"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = "/"
 	cmd.Env = []string{"LANG=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
-	var data output
-	cmd.Stdout = &data
-	if args[0] == "-V" {
-		cmd.Stderr = &data
+	stdout, stderr := output{limit: 4 << 20}, output{limit: 4 << 10}
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", probeFailure(stderr.data)
 	}
-	err := cmd.Run()
-	return string(data), err == nil && len(data) < 4<<20
+	if len(stdout.data) == stdout.limit {
+		// A large config dump still passed the test. Only use complete lines.
+		if args[0] != "-T" && args[0] != "-S" {
+			return "", "CONFIG_TEST_FAILED"
+		}
+		stdout.data = stdout.data[:bytes.LastIndexByte(stdout.data, '\n')+1]
+	}
+	if args[0] == "-V" {
+		// Nginx prints build flags to stderr even on success.
+		return string(stdout.data) + " " + string(stderr.data), ""
+	}
+	return string(stdout.data), ""
 }
 
 func (s *scanner) sockets() map[string]int {
@@ -205,7 +234,7 @@ func (s *scanner) running() []Instance {
 		if name == "apache2" || name == "httpd" || name == "openresty" {
 			i.Unit = name
 		}
-		for _, base := range []string{"/www/server/nginx", "/usr/local/openresty/nginx", "/usr/local/nginx", "/opt/nginx"} {
+		for _, base := range []string{"/www/server/nginx", "/www/server/openresty/nginx", "/usr/local/openresty/nginx", "/usr/local/nginx", "/opt/nginx"} {
 			if strings.HasPrefix(exe, base+"/") {
 				i.Config = base + "/conf/nginx.conf"
 			}
@@ -285,7 +314,7 @@ func (s *scanner) identify(i *Instance) {
 			i.Unit = "openresty"
 		}
 		if i.Binary == "" {
-			i.Binary = s.binary(filepath.Join(filepath.Dir(filepath.Dir(i.Config)), "sbin/nginx"), "/usr/sbin/nginx", "/usr/local/sbin/nginx")
+			i.Binary = s.binary(filepath.Join(filepath.Dir(filepath.Dir(i.Config)), "sbin/nginx"), "/usr/sbin/nginx", "/usr/local/sbin/nginx", "/sbin/nginx")
 		}
 	case "apache":
 		i.ReloadStrategy = "apache_graceful"
@@ -312,7 +341,7 @@ func (s *scanner) identify(i *Instance) {
 	i.MainPID = 0
 	if pid > 0 {
 		systemctl := s.binary("/usr/bin/systemctl", "/bin/systemctl")
-		if value, ok := s.probe(systemctl, "show", i.Unit+".service", "-p", "MainPID", "--value"); ok && strings.TrimSpace(value) == strconv.Itoa(pid) {
+		if value, code := s.probe(systemctl, "show", i.Unit+".service", "-p", "MainPID", "--value"); code == "" && strings.TrimSpace(value) == strconv.Itoa(pid) {
 			i.MainPID = pid
 			i.ReloadStrategy = "systemd"
 		}
@@ -339,42 +368,38 @@ func (s *scanner) instance(i Instance) {
 		svc.InstallKind = "openresty"
 	}
 	s.Report.Services = append(s.Report.Services, svc)
-	trustedConfig := s.parse(i, i.Config)
-	if s.root == "/" && !trustedConfig {
-		i.Binary = ""
-		i.MainPID = 0
-	}
+	s.parse(i, i.Config)
 	var extra []string
 	var adapted string
-	if s.root == "/" && i.Binary != "" && trustedConfig && (running || configType(i.Config) == i.Type) {
+	if s.root == "/" && s.trusted(i.Config) && s.trusted(i.Binary) && (running || configType(i.Config) == i.Type) {
+		var out, code string
 		switch i.Type {
 		case "nginx":
 			args := []string{"-T", "-c", i.Config}
 			if i.Prefix != "" && s.trusted(i.Prefix) {
 				args = append(args, "-p", i.Prefix)
 			}
-			out, ok := s.probe(i.Binary, args...)
-			i.Ready = ok
-			if ok {
-				for _, line := range strings.Split(out, "\n") {
-					if path, ok := strings.CutPrefix(line, "# configuration file /"); ok && strings.HasSuffix(path, ":") {
-						extra = append(extra, "/"+strings.TrimSuffix(path, ":"))
-					}
+			out, code = s.probe(i.Binary, args...)
+			for _, line := range strings.Split(out, "\n") {
+				if path, ok := strings.CutPrefix(line, "# configuration file /"); ok && strings.HasSuffix(path, ":") {
+					extra = append(extra, "/"+strings.TrimSuffix(path, ":"))
 				}
 			}
 		case "apache":
-			out, ok := s.probe(i.Binary, "-S", "-f", i.Config)
-			i.Ready = ok
+			out, code = s.probe(i.Binary, "-S", "-f", i.Config)
 			for _, m := range apacheFile.FindAllStringSubmatch(out, -1) {
 				extra = append(extra, m[1])
 			}
 		case "caddy":
-			adapted, i.Ready = s.probe(i.Binary, "adapt", "--config", i.Config)
+			adapted, code = s.probe(i.Binary, "adapt", "--config", i.Config)
 		default:
-			i.Ready = i.MainPID > 0
+			if i.MainPID <= 0 {
+				code = "CONFIG_TEST_FAILED"
+			}
 		}
+		i.Ready = code == ""
 		if !i.Ready {
-			s.skip("CONFIG_TEST_FAILED", i.Config)
+			s.skip(code, i.Config)
 		}
 	}
 	s.Instances[i.ID] = i

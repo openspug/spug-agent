@@ -24,11 +24,31 @@ func (a client) rpc(ctx context.Context, method string, p helper.Params) (helper
 	return helper.Call(ctx, helper.DefaultSocket, method, p)
 }
 
+func inspectError(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "SOCKET_NOT_FOUND"
+	case errors.Is(err, os.ErrPermission):
+		return "SOCKET_PERMISSION_DENIED"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "HELPER_TIMEOUT"
+	}
+	switch code := err.Error(); code {
+	case "UNSAFE_LOCAL_CONFIGURATION", "INVALID_HELPER_RESPONSE", "RESPONSE_TOO_LARGE", "HELPER_FAILED":
+		return code
+	}
+	return "HELPER_UNAVAILABLE"
+}
+
 func (a *client) inspect(ctx context.Context) {
 	a.inventory = nil
-	if inv, err := a.rpc(ctx, "inspect_instances", helper.Params{}); err == nil {
-		a.inventory = &inv
+	inv, err := a.rpc(ctx, "inspect_instances", helper.Params{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "spug-agent-helper inspect_instances failed (%s)\n", inspectError(err))
+		return
 	}
+	a.inventory = &inv
+	a.fallbackServices = nil
 }
 
 // Only a missing V2 heartbeat selects V1. A signature, authorization or
@@ -36,19 +56,30 @@ func (a *client) inspect(ctx context.Context) {
 func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 	scanDue := once || !time.Now().Before(a.nextDiscovery)
 	refreshed := false
+	var report c.DiscoveryV2Request
+	fallback := func() {
+		report = scanSites(a.scanRoot, cfg).Report
+		a.fallbackServices = report.Services
+	}
 	if once || !time.Now().Before(a.nextHeartbeat) || a.readonly && cfg.Mode == "managed" && a.lastHeartbeat.AgentMode == "managed" {
 		if cfg.Discover && (scanDue || a.inventory == nil) {
 			a.inspect(ctx)
+			if a.inventory == nil && scanDue {
+				fallback()
+			}
 			refreshed = true
 		} else if !cfg.Discover {
 			// An existing binding can still need HTTP-01 for renewal. Check
 			// helper availability without collecting an inventory.
 			a.inventory = nil
-			if _, err := a.rpc(ctx, "inspect_instances", helper.Params{ProbeOnly: true}); err == nil {
+			a.fallbackServices = nil
+			if _, err := a.rpc(ctx, "inspect_instances", helper.Params{ProbeOnly: true}); err != nil {
+				fmt.Fprintf(os.Stderr, "spug-agent-helper probe failed (%s)\n", inspectError(err))
+			} else {
 				a.inventory = &helper.Result{}
 			}
 		}
-		caps, detail := capabilityReport(cfg, a.inventory)
+		caps, detail := capabilityReport(cfg, a.inventory, a.fallbackServices...)
 		in := c.HeartbeatV2Request{HeartbeatRequest: c.HeartbeatRequest{AgentVersion: version, Capabilities: caps}, AgentMode: cfg.Mode, CapabilitiesDetail: detail}
 		for _, r := range a.drift {
 			if r.Status != "repaired" || cfg.Mode == "managed" && !a.readonly {
@@ -87,11 +118,12 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 		if !refreshed {
 			a.inspect(ctx)
 		}
-		var report c.DiscoveryV2Request
 		if a.inventory != nil {
 			report = withHooks(a.inventory.Report, cfg)
 		} else {
-			report = scanSites(a.scanRoot, cfg).Report
+			if report.ScanID == "" {
+				fallback()
+			}
 			if report.Status == "completed" {
 				report.Status = "partial"
 			}

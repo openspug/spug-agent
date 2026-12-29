@@ -151,7 +151,7 @@ func (s *scanner) configError(path string, err error) {
 var locations = []string{
 	"/etc/nginx", "/etc/apache2", "/etc/httpd", "/etc/caddy", "/etc/haproxy", "/etc/postfix", "/etc/dovecot",
 	"/www/server/nginx/conf", "/www/server/apache/conf", "/www/server/panel/vhost/nginx", "/www/server/panel/vhost/apache", "/www/server/panel/vhost/cert",
-	"/usr/local/openresty/nginx/conf", "/usr/local/nginx/conf", "/opt/nginx/conf",
+	"/www/server/openresty/nginx/conf", "/usr/local/openresty/nginx/conf", "/usr/local/nginx/conf", "/opt/nginx/conf",
 	"/opt/1panel/apps/openresty", "/opt/1panel/www/conf.d", "/opt/1panel/www/cert", "/opt/1panel/www/sites",
 	"/etc/letsencrypt/live", "/etc/letsencrypt/archive", "/etc/letsencrypt/renewal", "/root/.acme.sh", "/etc/acme.sh",
 	"/etc/ssl/spug",

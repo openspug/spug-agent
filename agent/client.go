@@ -49,6 +49,7 @@ type client struct {
 	nextCleanup                  time.Time
 	drift                        []c.DriftReport
 	inventory                    *helper.Result
+	fallbackServices             []c.DiscoveredService
 	helperRPC                    func(context.Context, string, helper.Params) (helper.Result, error)
 	siteRoot                     string
 }
