@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openspug/spug-agent/agent/helper"
 	c "github.com/openspug/spug-agent/internal/protocol"
+	signing "github.com/openspug/spug-agent/internal/protocol"
 )
 
 type identity struct {
@@ -41,6 +44,13 @@ type client struct {
 	nextHeartbeat, nextDiscovery time.Time
 	readonly                     bool
 	scanRoot                     string
+	v2                           bool
+	discoverEnabled              bool
+	nextCleanup                  time.Time
+	drift                        []c.DriftReport
+	inventory                    *helper.Result
+	helperRPC                    func(context.Context, string, helper.Params) (helper.Result, error)
+	siteRoot                     string
 }
 
 type generationWatermark struct {
@@ -55,11 +65,15 @@ func (a client) isAdminPath(path string) bool {
 	return adminPath(path)
 }
 
-func (a client) targetFor(cfg config, b binding) target {
+func (a client) targetFor(cfg config, id uuid.UUID, b binding) target {
 	if a.makeTarget != nil {
 		return a.makeTarget(cfg, b)
 	}
-	return cfg.target(b)
+	target := cfg.target(b)
+	if stat, err := os.Lstat(helper.DefaultSocket); a.inventory != nil || err == nil && stat.Mode()&os.ModeSocket != 0 {
+		target.managed = &managedTarget{client: a, params: helper.Params{BindingID: id, TargetType: b.Target}}
+	}
+	return target
 }
 
 func generationsPath(receipts string) string {
@@ -145,20 +159,25 @@ func (a client) request(ctx context.Context, verb, method string, in, out any) e
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimSuffix(a.API, "/")+"/agent/v1/"+method, bytes.NewReader(data))
+	path := "/agent/v1/" + method
+	if strings.HasPrefix(method, "v2/") {
+		path = "/agent/" + method
+	}
+	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimSuffix(a.API, "/")+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if method != "enroll" {
-		msg := c.AgentRequest{Method: verb, RequestURI: req.URL.RequestURI(), AgentID: a.AgentID.String(), Timestamp: time.Now().UTC().Format(time.RFC3339), Nonce: uuid.NewString(), Body: data}
-		sig, e := c.SignAgentRequest(a.key, msg)
+		msg := signing.AgentRequest{Method: verb, RequestURI: req.URL.RequestURI(), AgentID: a.AgentID.String(), Timestamp: time.Now().UTC().Format(time.RFC3339), Nonce: uuid.NewString(), Body: data}
+		sig, e := signing.SignAgentRequest(a.key, msg)
 		if e != nil {
 			return e
 		}
-		for k, v := range c.AgentSignatureHeaders(msg, sig) {
-			req.Header.Set(k, v)
-		}
+		req.Header.Set("X-Signature", base64.StdEncoding.EncodeToString(sig))
+		req.Header.Set("X-Agent-ID", msg.AgentID)
+		req.Header.Set("X-Timestamp", msg.Timestamp)
+		req.Header.Set("X-Nonce", msg.Nonce)
 	}
 	hc := http.Client{Timeout: 40 * time.Second, Transport: a.transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := hc.Do(req)
@@ -244,7 +263,7 @@ func (a *client) enroll(ctx context.Context, dir, name, secret string, caps []st
 	if _, err = os.Lstat(path); !os.IsNotExist(err) {
 		return errors.New("already enrolled")
 	}
-	pub, key, err := c.GenerateAgentKey()
+	pub, key, err := signing.GenerateAgentKey()
 	if err != nil {
 		return err
 	}
@@ -256,11 +275,12 @@ func (a *client) enroll(ctx context.Context, dir, name, secret string, caps []st
 		return err
 	}
 	a.key = key
-	req := c.EnrollRequest{Token: secret, Name: name, Hostname: host, OSArch: runtime.GOOS + "/" + runtime.GOARCH, AgentVersion: protocolVersion, Ed25519PublicKey: pub, Capabilities: caps}
+	requested := a.AgentMode
+	req := c.EnrollRequest{AgentMode: requested, Token: secret, Name: name, Hostname: host, OSArch: runtime.GOOS + "/" + runtime.GOARCH, AgentVersion: version, Ed25519PublicKey: pub, Capabilities: caps}
 	if err = a.post(ctx, "enroll", req, &a.EnrollResponse); err != nil {
 		return err
 	}
-	if a.AgentMode != "readonly" || a.AgentID == uuid.Nil {
+	if a.AgentID == uuid.Nil || (a.AgentMode != "readonly" && (a.AgentMode != "managed" || requested != "managed")) {
 		return errors.New("invalid enrollment")
 	}
 	return saveJSON(path, a.identity)
@@ -268,7 +288,7 @@ func (a *client) enroll(ctx context.Context, dir, name, secret string, caps []st
 
 func (a client) heartbeat(ctx context.Context, caps []string) (c.HeartbeatResponse, error) {
 	var hb c.HeartbeatResponse
-	err := a.post(ctx, "heartbeat", c.HeartbeatRequest{AgentVersion: protocolVersion, Capabilities: caps}, &hb)
+	err := a.post(ctx, "heartbeat", c.HeartbeatRequest{AgentVersion: version, Capabilities: caps}, &hb)
 	return hb, err
 }
 
@@ -332,11 +352,8 @@ func (a client) replay(ctx context.Context, dir string) error {
 	return nil
 }
 
-func (a *client) cycle(ctx context.Context, dir, path string, once bool) error {
-	cfg, err := readConfig(path)
-	if err != nil {
-		return err
-	}
+func (a *client) cycleV1(ctx context.Context, cfg config, dir, path string, once bool) error {
+	var err error
 	caps := capabilities(cfg)
 	if once || !time.Now().Before(a.nextHeartbeat) || a.readonly && cfg.Mode == "managed" {
 		hb, err := a.heartbeat(ctx, caps)
@@ -444,7 +461,7 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 		expectedMinGen = max(expectedMinGen, st.AppliedGeneration)
 		b.AllowGreenfield = false
 	}
-	if !a.isAdminPath(path) || !bound || cfg.Mode != "managed" || hb.AgentMode != "managed" || l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen || !c.SupportsTarget(protocolVersion, b.Target, caps) {
+	if !a.isAdminPath(path) || !bound || cfg.Mode != "managed" || hb.AgentMode != "managed" || l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen || !c.SupportsTarget(version, b.Target, caps) {
 		if bound && (l.AuthorizationRevision != b.Revision || l.DeploymentGeneration < expectedMinGen) {
 			return reject(c.ErrStaleDeploymentContext)
 		}
@@ -465,7 +482,7 @@ func (a client) execute(ctx context.Context, cfg config, path, receipts string, 
 	// A crash after the switch must never cause a second reload. Replace this
 	// conservative marker atomically with the final evidence before transmission.
 	checkpoint := func(stage string) error { return saveJSON(file, failure(l, stage, "INTERRUPTED_VERIFY_MANUALLY")) }
-	t := a.targetFor(cfg, b)
+	t := a.targetFor(cfg, l.BindingID, b)
 	t.download = func() ([]byte, error) {
 		data, err := a.download(ctx, certID, l)
 		requestErr = err

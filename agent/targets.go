@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
+	"slices"
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/openspug/spug-agent/agent/helper"
 	c "github.com/openspug/spug-agent/internal/protocol"
 )
 
@@ -50,7 +52,10 @@ func configFailure(stderr []byte, err error) error {
 }
 
 type systemRunner struct{}
-type localVerifier struct{ addr string }
+type localVerifier struct {
+	addr            string
+	allowExpiredPin *[32]byte
+}
 
 var commands = map[string][2][]string{
 	"nginx":   {{"nginx", "-t"}, {"systemctl", "reload", "nginx"}},
@@ -76,21 +81,74 @@ func program(name string) string {
 	return ""
 }
 
-func capabilities(cfg config) []string {
-	out := []string{}
-	if runtime.GOOS != "linux" {
-		return out
+func capabilitiesDetail(cfg config, helperAvailable bool) map[string]c.CapabilityDetail {
+	managed := cfg.Mode == "managed" && helperAvailable
+	hook := c.CapabilityDetail{Supported: true, Configured: len(cfg.Hooks) > 0, Ready: len(cfg.Hooks) > 0}
+	if !hook.Configured {
+		hook.Reason = "NO_NAMED_HOOK"
 	}
-	for _, t := range []string{"nginx", "apache", "haproxy", "postfix", "dovecot", "files_hook"} {
-		pair := commands[t]
-		if (t == "files_hook" && len(cfg.Hooks) > 0) || (t != "files_hook" && program(pair[0][0]) != "" && program(pair[1][0]) != "") {
-			if c.SupportsTarget(protocolVersion, t, []string{t}) {
-				out = append(out, t)
-			}
-		}
+	http := c.CapabilityDetail{Supported: true, Ready: managed}
+	if cfg.Mode != "managed" {
+		http.Reason = "READONLY_MODE"
+	} else if !helperAvailable {
+		http.Reason = "HELPER_UNAVAILABLE"
+	}
+	out := map[string]c.CapabilityDetail{"files_hook": hook, "http_01": http}
+	for kind, pair := range commands {
+		check := program(pair[0][0]) != ""
+		reload := check && program(pair[1][0]) != ""
+		out[kind] = c.CapabilityDetail{Supported: true, Detected: check, ConfigTestReady: check, ReloadReady: reload, Ready: reload}
 	}
 	return out
 }
+
+func capabilityReport(cfg config, inventory *helper.Result) ([]string, map[string]c.CapabilityDetail) {
+	detail := capabilitiesDetail(cfg, inventory != nil)
+	if inventory != nil && inventory.Report.Services != nil {
+		// The helper's verified instance list takes precedence over PATH.
+		for kind := range commands {
+			detail[kind] = c.CapabilityDetail{Supported: true}
+		}
+		for _, srv := range inventory.Report.Services {
+			d, ok := detail[srv.Type]
+			if !ok && srv.Type != "caddy" {
+				continue
+			}
+			d = c.CapabilityDetail{Supported: true, Detected: true}
+			if slices.Contains(inventory.Ready, srv.Type) {
+				d.ConfigTestReady, d.ReloadReady, d.Ready = true, true, true
+				d.AutoTakeoverReady = cfg.Mode == "managed" && (srv.Type == "nginx" || srv.Type == "apache")
+			}
+			detail[srv.Type] = d
+		}
+	}
+	caps := []string{}
+	for _, name := range []string{"nginx", "apache", "caddy", "haproxy", "postfix", "dovecot", "files_hook"} {
+		d, ok := detail[name]
+		if !ok {
+			continue
+		}
+		if d.Ready {
+			caps = append(caps, name)
+		} else if d.Reason == "" {
+			d.Reason = "NOT_DETECTED"
+			if d.Detected {
+				d.Reason = "CONFIG_TEST_OR_RELOAD_UNAVAILABLE"
+			}
+			detail[name] = d
+		}
+	}
+	if detail["http_01"].Ready {
+		caps = append(caps, "auto_takeover", "http_01")
+	}
+	return caps, detail
+}
+
+func capabilities(cfg config) []string {
+	caps, _ := capabilityReport(cfg, nil)
+	return caps
+}
+
 func (systemRunner) Run(ctx context.Context, name string, args ...string) error {
 	path := program(name)
 	if path == "" || !adminPath(path) {
@@ -123,13 +181,17 @@ func (v localVerifier) Verify(ctx context.Context, domain, protocol string, port
 		if err != nil {
 			continue
 		}
-		err = handshake(ctx, conn, domain, protocol, pin)
+		err = v.handshake(ctx, conn, domain, protocol, pin)
 		conn.Close()
 		return err
 	}
 	return err
 }
 func handshake(ctx context.Context, conn net.Conn, domain, protocol string, pin [32]byte) error {
+	return (localVerifier{}).handshake(ctx, conn, domain, protocol, pin)
+}
+
+func (v localVerifier) handshake(ctx context.Context, conn net.Conn, domain, protocol string, pin [32]byte) error {
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
@@ -140,7 +202,7 @@ func handshake(ctx context.Context, conn net.Conn, domain, protocol string, pin 
 			return mismatch
 		}
 		leaf := s.PeerCertificates[0]
-		if time.Now().Before(leaf.NotBefore) || time.Now().After(leaf.NotAfter) {
+		if time.Now().Before(leaf.NotBefore) || (!time.Now().Before(leaf.NotAfter) && (v.allowExpiredPin == nil || *v.allowExpiredPin != pin)) {
 			return errors.New("live certificate outside validity")
 		}
 		return leaf.VerifyHostname(domain)
@@ -166,13 +228,20 @@ func handshake(ctx context.Context, conn net.Conn, domain, protocol string, pin 
 
 type target struct {
 	binding
-	actions  [2][]string
-	runner   CommandRunner
-	verifier ProtocolVerifier
-	download func() ([]byte, error)
+	actions     [2][]string
+	runner      CommandRunner
+	verifier    ProtocolVerifier
+	download    func() ([]byte, error)
+	pendingIDs  []*uuid.UUID
+	pending     string
+	beforeWrite func() bool
+	managed     *managedTarget
 }
 
 func (t target) action(ctx context.Context, index int) error {
+	if t.managed != nil {
+		return t.managed.action(ctx, index)
+	}
 	cmd := t.actions[index]
 	return t.runner.Run(ctx, cmd[0], cmd[1:]...)
 }

@@ -27,6 +27,7 @@ import (
 
 	"github.com/google/uuid"
 	c "github.com/openspug/spug-agent/internal/protocol"
+	signing "github.com/openspug/spug-agent/internal/protocol"
 )
 
 func must(t *testing.T, err error) {
@@ -61,13 +62,17 @@ func TestSignedReplay(t *testing.T) {
 	path := filepath.Join(dir, "agent.yaml")
 	must(t, save(path, []byte("agent_mode: readonly\n")))
 	id := uuid.New()
-	guard := c.NewNonceGuard(50)
+	guard := signing.NewNonceGuard(50)
 	var pub ed25519.PublicKey
 	var calls []string
 	var received [][]byte
 	mode := "managed"
 	lease := c.DeploymentLease{RunID: uuid.New(), LeaseID: uuid.New(), DeploymentJobID: uuid.New(), BindingID: uuid.New(), AttemptNo: 1, LeaseExpiresAt: time.Now().Add(time.Minute)}
 	handler := recorder(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/agent/v2/heartbeat" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		method := filepath.Base(r.URL.Path)
 		calls = append(calls, method)
 		raw, _ := io.ReadAll(r.Body)
@@ -85,9 +90,9 @@ func TestSignedReplay(t *testing.T) {
 			enc.Encode(c.EnrollResponse{AgentID: id, AgentMode: "readonly"})
 			return
 		}
-		msg := c.AgentRequest{Method: "POST", RequestURI: r.RequestURI, AgentID: r.Header.Get("X-Agent-ID"), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce"), Body: raw}
+		msg := signing.AgentRequest{Method: "POST", RequestURI: r.RequestURI, AgentID: r.Header.Get("X-Agent-ID"), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce"), Body: raw}
 		sig, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Signature"))
-		if msg.AgentID != id.String() || !c.VerifyAgentRequest(pub, msg, sig, time.Now(), guard) || bytes.Contains(raw, []byte("one-time")) {
+		if msg.AgentID != id.String() || !signing.VerifyAgentRequest(pub, msg, sig, time.Now(), guard) || bytes.Contains(raw, []byte("one-time")) {
 			t.Error("bad signature, nonce or body")
 		}
 		switch method {
@@ -148,7 +153,7 @@ func (h recorder) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func testClient(t *testing.T, h recorder) client {
-	_, key, err := c.GenerateAgentKey()
+	_, key, err := signing.GenerateAgentKey()
 	must(t, err)
 	return client{identity: identity{API: "https://agent.test", EnrollResponse: c.EnrollResponse{AgentID: uuid.New()}}, key: key, transport: h}
 }
@@ -160,6 +165,10 @@ func TestDaemonCadence(t *testing.T) {
 	hb := c.HeartbeatResponse{AgentMode: "readonly"}
 	var beats, discoveries, polls int
 	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/agent/v2/heartbeat" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		switch filepath.Base(r.URL.Path) {
 		case "heartbeat":
 			beats++
@@ -290,6 +299,10 @@ func TestPermanentReceiptConflict(t *testing.T) {
 	}
 	sent, polls := 0, 0
 	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/agent/v2/heartbeat" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		switch filepath.Base(r.URL.Path) {
 		case "heartbeat":
 			json.NewEncoder(w).Encode(c.HeartbeatResponse{AgentMode: "managed"})
@@ -401,8 +414,8 @@ func TestSignedLeaseAndBundle(t *testing.T) {
 		must(t, err)
 		sig, err := base64.StdEncoding.DecodeString(r.Header.Get("X-Signature"))
 		must(t, err)
-		msg := c.AgentRequest{Method: r.Method, RequestURI: r.RequestURI, Body: raw, AgentID: a.AgentID.String(), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce")}
-		if !c.VerifyAgentRequest(a.key.Public().(ed25519.PublicKey), msg, sig, time.Now(), c.NewNonceGuard(1)) {
+		msg := signing.AgentRequest{Method: r.Method, RequestURI: r.RequestURI, Body: raw, AgentID: a.AgentID.String(), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce")}
+		if !signing.VerifyAgentRequest(a.key.Public().(ed25519.PublicKey), msg, sig, time.Now(), signing.NewNonceGuard(1)) {
 			t.Fatal("invalid signature")
 		}
 		switch r.URL.Path {
@@ -448,7 +461,7 @@ func TestSignedLeaseAndBundle(t *testing.T) {
 	if gets != 2 {
 		t.Fatal(gets)
 	}
-	if _, _, err = stage(f.binding, f.lease, f.roots); err != nil {
+	if _, _, err = stage(f.binding, f.lease, f.roots, target.pending); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -476,14 +489,24 @@ func TestCSRRetry(t *testing.T) {
 		t.Fatal("503 ignored")
 	}
 	must(t, a.submitCSR(t.Context(), b, task))
-	info, err := os.Stat(filepath.Join(b.Dir, "pending/privkey.pem"))
+	info, err := os.Stat(filepath.Join(b.Dir, "pending", task.OrderID.String(), "privkey.pem"))
 	must(t, err)
 	if info.Mode().Perm() != 0600 {
 		t.Fatal(info.Mode())
 	}
+	task.KeyAlgorithm = "RSA_2048"
+	if _, err = prepareCSR(b, task); err != mismatch {
+		t.Fatal("cached CSR accepted for another algorithm", err)
+	}
+	task.KeyAlgorithm = "ECDSA_P256"
 	task.SANs = append(task.SANs, "extra.example.com")
 	if a.submitCSR(t.Context(), b, task) == nil {
 		t.Fatal("scope mismatch")
+	}
+	task.SANs = []string{host}
+	must(t, save(filepath.Join(b.Dir, "pending", task.OrderID.String(), "privkey.pem"), []byte("invalid")))
+	if _, err = prepareCSR(b, task); err != mismatch {
+		t.Fatal("cached CSR accepted after key loss", err)
 	}
 }
 

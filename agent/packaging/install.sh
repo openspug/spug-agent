@@ -6,20 +6,34 @@ fail() {
     exit 1
 }
 
-DISCOVER=0
-for arg in "$@"; do
-    case "$arg" in
-        --discover) DISCOVER=1 ;;
+MODE=managed
+DISCOVER=true
+mode_set=false
+discover_set=false
+api=${SPUG_API_URL:-https://ssl.spug.dev}
+name=$(hostname)
+prompt=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --discover) DISCOVER=true; discover_set=true ;;
+        --no-discover) DISCOVER=false; discover_set=true ;;
+        --mode) [ "$#" -ge 2 ] || fail "missing mode"; MODE=$2; mode_set=true; shift ;;
+        --api) [ "$#" -ge 2 ] || fail "missing origin"; api=$2; shift ;;
+        --name) [ "$#" -ge 2 ] || fail "missing name"; name=$2; shift ;;
+        --token-prompt) prompt=true ;;
         --help|-h)
             cat <<'USAGE'
-Usage: install.sh [--discover]
-  --discover  Opt in to read-only local site discovery in /etc/spug/agent.yaml (default: off)
+Usage: install.sh [--mode managed|readonly] [--discover|--no-discover]
+                  [--api HTTPS_ORIGIN] [--name HOST] [--token-prompt]
+Fresh installs default to managed discovery. Upgrades preserve local policy
+unless explicitly changed. --token-prompt also enrolls and starts the agent.
 USAGE
-            exit 0
-            ;;
-        *) fail "unknown option: $arg" ;;
+            exit 0 ;;
+        *) fail "unknown option" ;;
     esac
+    shift
 done
+case "$MODE" in managed|readonly) ;; *) fail "invalid mode" ;; esac
 
 [ "$(uname -s)" = Linux ] || fail "Linux is required"
 [ "$(id -u)" = 0 ] || fail "run as root (sudo sh)"
@@ -33,7 +47,6 @@ esac
 
 base=${SPUG_DOWNLOAD_BASE:-https://ssl.spug.dev/downloads}
 while [ "${base%/}" != "$base" ]; do base=${base%/}; done
-file=spug-agent-linux-${ARCH}
 tmp=$(mktemp -d)
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
@@ -49,25 +62,31 @@ download() {
     fi
 }
 
-download "$file"
+digest() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1"
+    else
+        fail "sha256sum or shasum is required"
+    fi
+}
+
 download SHA256SUMS
-expected=$(awk -v file="$file" '
-    { sub(/\r$/, "") }
-    NF == 2 && ($2 == file || $2 == "*" file) {
-        if (length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ || digest != "") exit 1
-        digest = tolower($1)
-    }
-    END { if (digest == "") exit 1; print digest }
-' "$tmp/SHA256SUMS") || fail "missing or invalid SHA256SUMS entry for $file"
-if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$tmp/$file")
-elif command -v shasum >/dev/null 2>&1; then
-    actual=$(shasum -a 256 "$tmp/$file")
-else
-    fail "sha256sum or shasum is required"
-fi
-actual_digest=$(printf '%s' "${actual%% *}" | tr '[:upper:]' '[:lower:]')
-[ "$actual_digest" = "$expected" ] || fail "SHA-256 mismatch for $file"
+for file in spug-agent-linux-${ARCH} spug-agent-helper-linux-${ARCH}; do
+    download "$file"
+    expected=$(awk -v file="$file" '
+        { sub(/\r$/, "") }
+        NF == 2 && ($2 == file || $2 == "*" file) {
+            if (length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ || digest != "") exit 1
+            digest = tolower($1)
+        }
+        END { if (digest == "") exit 1; print digest }
+    ' "$tmp/SHA256SUMS") || fail "missing or invalid SHA256SUMS entry for $file"
+    actual=$(digest "$tmp/$file")
+    actual_digest=$(printf '%s' "${actual%% *}" | tr '[:upper:]' '[:lower:]')
+    [ "$actual_digest" = "$expected" ] || fail "SHA-256 mismatch for $file"
+done
 
 if ! getent group spug-agent >/dev/null 2>&1 && ! grep -q '^spug-agent:' /etc/group; then
     if command -v groupadd >/dev/null 2>&1; then
@@ -92,65 +111,92 @@ if ! id -u spug-agent >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root /etc/spug
-install -d -m 0750 -o spug-agent -g spug-agent /var/lib/spug-agent
-install -d -m 0755 -o spug-agent -g spug-agent /etc/ssl/spug
 [ -d /usr/local/bin ] || install -d -m 0755 -o root -g root /usr/local/bin
-install -m 0755 -o root -g root "$tmp/$file" /usr/local/bin/spug-agent
+install -d -m 0700 -o root -g root /etc/spug/managed
+# Allow Web workers to traverse to public challenges only. The sticky bit
+# protects the root-owned snapshots directory from the service account.
+install -d -m 1771 -o root -g spug-agent /var/lib/spug-agent
+for path in /var/lib/spug-agent/http01 /var/lib/spug-agent/snapshots /etc/ssl/spug /etc/spug/agent.yaml; do
+    [ ! -L "$path" ] || fail "refusing symlink at $path"
+done
+install -d -m 0755 -o spug-agent -g spug-agent /var/lib/spug-agent/http01 /etc/ssl/spug
+install -d -m 0700 -o root -g root /var/lib/spug-agent/snapshots
+for program in spug-agent spug-agent-helper; do
+    install -m 0755 -o root -g root "$tmp/$program-linux-$ARCH" "/usr/local/bin/$program"
+done
 
-if [ "$DISCOVER" = 1 ]; then
-    if [ ! -f /etc/spug/agent.yaml ]; then
-        cat > "$tmp/agent.yaml" <<'YAML'
-agent_mode: readonly
-discover_unmanaged_enabled: true
-YAML
-        install -m 0644 -o root -g root "$tmp/agent.yaml" /etc/spug/agent.yaml
-    elif ! grep -Eq '^[[:space:]]*discover_unmanaged_enabled:[[:space:]]*true([[:space:]]|$)' /etc/spug/agent.yaml; then
-        if grep -Eq '^[[:space:]]*discover_unmanaged_enabled:' /etc/spug/agent.yaml; then
-            awk '
-                /^[[:space:]]*discover_unmanaged_enabled:/ { print "discover_unmanaged_enabled: true"; next }
-                { print }
-            ' /etc/spug/agent.yaml > "$tmp/agent.yaml"
-        else
-            cat /etc/spug/agent.yaml > "$tmp/agent.yaml"
-            printf '\ndiscover_unmanaged_enabled: true\n' >> "$tmp/agent.yaml"
-        fi
-        install -m 0644 -o root -g root "$tmp/agent.yaml" /etc/spug/agent.yaml
-    fi
-fi
-
-if [ -d /etc/polkit-1/rules.d ] || command -v polkitd >/dev/null 2>&1; then
-    install -d -m 0755 -o root -g root /etc/polkit-1/rules.d
-    cat > "$tmp/50-spug-agent-reload.rules" <<'POLKIT'
-// Minimal reload-only Polkit rule for spug-agent (keeps NoNewPrivileges=true).
-polkit.addRule(function(action, subject) {
-    if (action.id === "org.freedesktop.systemd1.manage-units" &&
-        subject.user === "spug-agent") {
-        var unit = action.lookup("unit");
-        var verb = action.lookup("verb");
-        var allowed = {
-            "nginx.service": true,
-            "apache2.service": true,
-            "httpd.service": true,
-            "haproxy.service": true,
-            "postfix.service": true,
-            "dovecot.service": true
-        };
-        if (verb === "reload" && allowed[unit]) {
-            return polkit.Result.YES;
+config=/etc/spug/agent.yaml
+if [ ! -f "$config" ]; then
+    printf 'agent_mode: %s\ndiscover_unmanaged_enabled: %s\n' "$MODE" "$DISCOVER" > "$tmp/agent.yaml"
+    install -m 0640 -o root -g spug-agent "$tmp/agent.yaml" "$config"
+else
+    /usr/local/bin/spug-agent preflight >/dev/null
+    awk -v mode="$MODE" -v discover="$DISCOVER" -v m="$mode_set" -v d="$discover_set" '
+        /^agent_mode:/ && m=="true" { print "agent_mode: " mode; foundMode=1; next }
+        /^discover_unmanaged_enabled:/ && d=="true" { print "discover_unmanaged_enabled: " discover; foundDiscovery=1; next }
+        { print }
+        END {
+            if (m=="true" && !foundMode) print "agent_mode: " mode
+            if (d=="true" && !foundDiscovery) print "discover_unmanaged_enabled: " discover
         }
-    }
-});
-POLKIT
-    install -m 0644 -o root -g root "$tmp/50-spug-agent-reload.rules" /etc/polkit-1/rules.d/50-spug-agent-reload.rules
+    ' "$config" > "$tmp/agent.yaml"
+    chmod 0640 "$tmp/agent.yaml"
+    /usr/local/bin/spug-agent preflight --config "$tmp/agent.yaml" >/dev/null
+    install -m 0640 -o root -g spug-agent "$tmp/agent.yaml" "$config"
 fi
 
-if [ -d /etc/systemd/system ]; then
-    cat > "$tmp/spug-agent.service" <<'UNIT'
+[ -d /etc/systemd/system ] || fail "systemd is required for the isolated helper"
+cat > "$tmp/spug-agent-helper.socket" <<'UNIT'
+[Unit]
+Description=Spug SSL local helper socket
+
+[Socket]
+ListenStream=/run/spug-agent/helper.sock
+SocketUser=spug-agent
+SocketGroup=spug-agent
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target
+UNIT
+cat > "$tmp/spug-agent-helper.service" <<'UNIT'
+[Unit]
+Description=Spug SSL privileged local helper
+Requires=spug-agent-helper.socket
+After=spug-agent-helper.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/spug-agent-helper
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/spug/managed /etc/ssl/spug /var/lib/spug-agent/snapshots
+ReadWritePaths=-/run/nginx.pid -/run/openresty.pid -/run/apache2 -/run/httpd
+ReadWritePaths=-/etc/nginx -/etc/apache2 -/etc/httpd -/usr/local/nginx/conf -/usr/local/openresty/nginx/conf -/opt/nginx/conf
+ReadWritePaths=-/www/server/panel/vhost -/www/server/nginx/conf -/www/server/apache/conf -/opt/1panel -/etc/openresty
+ReadWritePaths=-/var/log -/var/lib/nginx -/var/cache/nginx -/www/wwwlogs -/www/server/nginx/logs -/usr/local/nginx/logs -/usr/local/openresty/nginx/logs -/opt/nginx/logs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+UNIT
+cat > "$tmp/spug-agent.service" <<'UNIT'
 [Unit]
 Description=Spug SSL Agent
 Documentation=https://ssl.spug.dev/agent
-After=network-online.target
-Wants=network-online.target
+After=network-online.target spug-agent-helper.socket
+Wants=network-online.target spug-agent-helper.socket
 
 [Service]
 Type=simple
@@ -170,26 +216,40 @@ RestrictSUIDSGID=true
 LockPersonality=true
 UMask=0027
 ReadWritePaths=/var/lib/spug-agent /etc/ssl/spug
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-    install -m 0644 -o root -g root "$tmp/spug-agent.service" /etc/systemd/system/spug-agent.service
-    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl daemon-reload
+for unit in spug-agent.service spug-agent-helper.socket spug-agent-helper.service; do
+    install -m 0644 -o root -g root "$tmp/$unit" "/etc/systemd/system/$unit"
+done
+systemctl daemon-reload
+systemctl enable --now spug-agent-helper.socket
+if systemctl is-active --quiet spug-agent-helper.service; then
+    systemctl restart spug-agent-helper.service
+fi
+# Retire only the exact reload grant installed by v1.4.4. Keep custom
+# administrator rules intact and leave the old file available for inspection.
+rule=/etc/polkit-1/rules.d/50-spug-agent-reload.rules
+if [ -f "$rule" ] && [ ! -L "$rule" ]; then
+    old=$(digest "$rule")
+    if [ "${old%% *}" = 132e23f965a8a63272b0c3de97198acc77466d61a410b4d323c9c5f05b05270b ] && [ ! -e "$rule.disabled" ] && [ ! -L "$rule.disabled" ]; then
+        mv "$rule" "$rule.disabled"
+    else
+        printf '%s\n' "Review existing reload permissions in $rule" >&2
     fi
 fi
-
-cat <<EOF
-Installed spug-agent. Check the host:
-  spug-agent version
-  spug-agent preflight
-  spug-agent discover
-
-Enroll once in read-only mode. Enter the token at the hidden prompt:
-  sudo -u spug-agent /usr/local/bin/spug-agent enroll --api ${SPUG_API_URL:-https://ssl.spug.dev} --name "\$(hostname)" --state-dir /var/lib/spug-agent --token-prompt
-Or replace --token-prompt with --token-file /run/spug-enroll.token (owned by spug-agent, mode 0600).
-
-On a systemd host, start the service after enrollment:
+if [ "$prompt" = true ]; then
+    /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-prompt </dev/tty
+    systemctl enable --now spug-agent
+elif [ -f /var/lib/spug-agent/identity.json ]; then
+    systemctl try-restart spug-agent
+else
+    cat <<'EOF'
+Installed spug-agent and spug-agent-helper. To enroll once, run
+  sudo -u spug-agent /usr/local/bin/spug-agent setup --api https://ssl.spug.dev --name "$(hostname)" --state-dir /var/lib/spug-agent --token-prompt
   sudo systemctl enable --now spug-agent
+For unattended enrollment use --token-file with a private file owned by spug-agent.
 EOF
+fi

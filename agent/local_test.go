@@ -139,7 +139,7 @@ func TestDiscover(t *testing.T) {
 		t.Fatalf("%+v", d)
 	}
 	for _, s := range d.Sites {
-		if s.Domain != host || s.NotAfter == nil || s.Conflict == nil || *s.Conflict != "acme.sh,certbot" {
+		if s.Domain != host || s.NotAfter == nil || s.Conflict != nil {
 			t.Fatal(s)
 		}
 	}

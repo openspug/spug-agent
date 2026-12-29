@@ -16,7 +16,7 @@ import (
 )
 
 // BuildVersion is the CLI release shown by version and preflight.
-var BuildVersion = protocolVersion
+var BuildVersion = version
 
 func Run(ctx context.Context, args []string) error {
 	if err := ctx.Err(); err != nil {
@@ -29,7 +29,8 @@ func Run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var dir, api, name, file, root, domain, algo, sans string
-	var prompt, once bool
+	var prompt, once, discoveryEnabled, noDiscover bool
+	var mode string
 	var initOpts initBindingOptions
 	if cmd == "rollback" || cmd == "csr" {
 		if len(args) == 0 {
@@ -37,11 +38,12 @@ func Run(ctx context.Context, args []string) error {
 		}
 		domain, args = args[0], args[1:]
 	}
-	if cmd == "run" || cmd == "rollback" || cmd == "enroll" {
+	enrolling := cmd == "enroll" || cmd == "setup"
+	if cmd == "run" || cmd == "rollback" || enrolling {
 		flags.StringVar(&dir, "state-dir", defaultStateDir, "agent state")
 	}
 	path := defaultConfig
-	if cmd == "preflight" || cmd == "run" || cmd == "rollback" || cmd == "csr" || cmd == "init-binding" {
+	if enrolling || cmd == "preflight" || cmd == "run" || cmd == "rollback" || cmd == "csr" || cmd == "init-binding" {
 		flags.StringVar(&path, "config", path, "local configuration")
 	}
 	switch cmd {
@@ -53,7 +55,10 @@ func Run(ctx context.Context, args []string) error {
 		flags.StringVar(&root, "scan-dir", "", "configuration root")
 	case "run":
 		flags.BoolVar(&once, "once", false, "one cycle")
-	case "enroll":
+	case "enroll", "setup":
+		flags.StringVar(&mode, "mode", "managed", "managed or readonly")
+		flags.BoolVar(&discoveryEnabled, "discover", true, "report discovered sites")
+		flags.BoolVar(&noDiscover, "no-discover", false, "disable discovery")
 		flags.StringVar(&api, "api", "", "HTTPS origin")
 		flags.StringVar(&name, "name", "", "host name")
 		flags.StringVar(&file, "token-file", "", "0600 file")
@@ -64,8 +69,6 @@ func Run(ctx context.Context, args []string) error {
 		flags.StringVar(&initOpts.Domain, "domain", "", "site domain")
 		flags.StringVar(&initOpts.VerifyAddr, "verify-addr", "", "local verification host:port")
 		flags.StringVar(&initOpts.TargetGroup, "target-group", "", "group allowed to read deployed keys")
-		flags.StringVar(&initOpts.ImportFromCert, "import-from-cert", "", "existing PEM certificate chain")
-		flags.StringVar(&initOpts.ImportFromKey, "import-from-key", "", "matching private PEM key")
 		flags.StringVar(&initOpts.ServerName, "server-name", "", "authorized TLS name for live verification")
 		flags.StringVar(&initOpts.Sans, "sans", "", "optional comma-separated SANs")
 		flags.StringVar(&initOpts.Target, "target", "nginx", "service target type")
@@ -78,6 +81,7 @@ func Run(ctx context.Context, args []string) error {
 		flags.Int64Var(&initOpts.DeploymentGen, "deployment-gen", 1, "initial deployment generation")
 		flags.BoolVar(&initOpts.Greenfield, "greenfield", false, "allow first-time initialization without an existing certificate")
 		flags.BoolVar(&initOpts.Yes, "yes", false, "confirm writing local config and cert directories")
+		initOpts.registerImportFlags(flags)
 	default:
 		return errors.New("unsupported agent command")
 	}
@@ -106,6 +110,53 @@ func Run(ctx context.Context, args []string) error {
 		}
 		return a.run(ctx, dir, path, once)
 	}
+	if enrolling {
+		if (file != "") == prompt {
+			return errors.New("choose --token-file or --token-prompt")
+		}
+		if name == "" || api == "" {
+			return errors.New("missing --api or --name")
+		}
+		set := map[string]bool{}
+		flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if noDiscover && set["discover"] {
+			return invalidConfig
+		}
+		// V1 allowed standalone enrollment into a custom state directory
+		// with no installed policy. Keep that case readonly until configured.
+		_, statErr := os.Lstat(path)
+		legacy := cmd == "enroll" && dir != defaultStateDir && path == defaultConfig && os.IsNotExist(statErr) &&
+			!set["mode"] && !set["discover"] && !noDiscover
+		var cfg config
+		var err error
+		if !legacy {
+			cfg, err = setupConfig(path, cmd == "setup", mode, discoveryEnabled && !noDiscover, set["mode"], set["discover"] || noDiscover)
+		}
+		if err != nil {
+			return err
+		}
+		if os.Geteuid() == 0 && path == defaultConfig {
+			return enrollUnprivileged(ctx, cmd, args)
+		}
+		secret, e := token(file, prompt, os.Stdin)
+		if e != nil {
+			return e
+		}
+		a.API, a.AgentMode = api, cfg.Mode
+		if e = a.enroll(ctx, dir, name, secret, capabilities(cfg)); e != nil {
+			return e
+		}
+		if e = enc.Encode(a.identity); e != nil {
+			return e
+		}
+		if cfg.Mode != "" && a.AgentMode != cfg.Mode {
+			return errors.New("enrolled readonly, align the local agent_mode with the enrollment token")
+		}
+		if cfg.Discover {
+			return a.initialDiscovery(ctx, cfg)
+		}
+		return nil
+	}
 	cfg, err := readConfig(path)
 	if cmd == "version" || cmd == "preflight" {
 		view := c.AgentView{AgentVersion: BuildVersion, AgentMode: "readonly", OSArch: runtime.GOOS + "/" + runtime.GOARCH, Status: "offline", Capabilities: capabilities(cfg), DiscoveredSites: []c.DiscoveredSite{}}
@@ -115,6 +166,10 @@ func Run(ctx context.Context, args []string) error {
 		}
 		if cmd == "version" {
 			return enc.Encode(view)
+		}
+		if err == nil {
+			a.inspect(ctx)
+			view.Capabilities, view.CapabilitiesDetail = capabilityReport(cfg, a.inventory)
 		}
 		if e := enc.Encode(struct {
 			c.AgentView
@@ -129,20 +184,14 @@ func Run(ctx context.Context, args []string) error {
 		return err
 	}
 	if cmd == "discover" {
+		a.inspect(ctx)
+		if a.inventory != nil {
+			report := withHooks(a.inventory.Report, cfg)
+			return enc.Encode(localDiscovery{Report: report, Skipped: report.SkippedCount, Conflicts: []string{}})
+		}
 		return enc.Encode(scanSites("", cfg))
 	}
-	if cmd == "enroll" {
-		secret, e := token(file, prompt, os.Stdin)
-		if e != nil {
-			return e
-		}
-		a.API = api
-		if e = a.enroll(ctx, dir, name, secret, capabilities(cfg)); e != nil {
-			return e
-		}
-		return enc.Encode(a.identity)
-	}
-	for _, b := range cfg.Bindings {
+	for id, b := range cfg.Bindings {
 		if b.Domain != domain {
 			continue
 		}
@@ -165,7 +214,7 @@ func Run(ctx context.Context, args []string) error {
 			return err
 		}
 		status := c.ActionResponse{Status: "rolled_back"}
-		err = cfg.target(b).rollback(ctx)
+		err = a.targetFor(cfg, id, b).rollback(ctx)
 		if err != nil {
 			status.Status = "rollback_failed"
 		}

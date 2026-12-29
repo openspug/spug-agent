@@ -1,0 +1,28 @@
+[Unit]
+Description=Spug SSL privileged local helper
+Requires=spug-agent-helper.socket
+After=spug-agent-helper.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/spug-agent-helper
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/spug/managed /etc/ssl/spug /var/lib/spug-agent/snapshots
+ReadWritePaths=-/run/nginx.pid -/run/openresty.pid -/run/apache2 -/run/httpd
+ReadWritePaths=-/etc/nginx -/etc/apache2 -/etc/httpd -/usr/local/nginx/conf -/usr/local/openresty/nginx/conf -/opt/nginx/conf
+ReadWritePaths=-/www/server/panel/vhost -/www/server/nginx/conf -/www/server/apache/conf -/opt/1panel -/etc/openresty
+ReadWritePaths=-/var/log -/var/lib/nginx -/var/cache/nginx -/www/wwwlogs -/www/server/nginx/logs -/usr/local/nginx/logs -/usr/local/openresty/nginx/logs -/opt/nginx/logs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077

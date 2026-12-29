@@ -10,15 +10,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/google/uuid"
+	"github.com/openspug/spug-agent/agent/helper"
 	c "github.com/openspug/spug-agent/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
 
-// The API gates targets on this compatibility level, independently of GitHub tags.
-const protocolVersion = "1.4.4"
+const version = "2.0.0"
 const defaultConfig = "/etc/spug/agent.yaml"
 const defaultStateDir = "/var/lib/spug-agent"
 
@@ -34,20 +33,21 @@ type hook struct {
 	Reload string `yaml:"reload"`
 }
 type binding struct {
-	Domain          string   `yaml:"domain"`
-	ServerName      string   `yaml:"server_name,omitempty"`
-	Sans            []string `yaml:"sans,omitempty"`
-	Target          string   `yaml:"target_type"`
-	Dir             string   `yaml:"site_dir,omitempty"`
-	Hook            string   `yaml:"hook,omitempty"`
-	Protocol        string   `yaml:"protocol,omitempty"`
-	VerifyAddr      string   `yaml:"verify_addr,omitempty"`
-	TargetGroup     string   `yaml:"target_group,omitempty"`
-	Port            int      `yaml:"port,omitempty"`
-	Revision        int64    `yaml:"authorization_revision"`
-	Generation      int64    `yaml:"deployment_generation"`
-	Topology        string   `yaml:"verify_topology,omitempty"`
-	AllowGreenfield bool     `yaml:"allow_greenfield,omitempty"`
+	Domain               string   `yaml:"domain"`
+	ServerName           string   `yaml:"server_name,omitempty"`
+	Sans                 []string `yaml:"sans,omitempty"`
+	Target               string   `yaml:"target_type"`
+	Dir                  string   `yaml:"site_dir,omitempty"`
+	Hook                 string   `yaml:"hook,omitempty"`
+	Protocol             string   `yaml:"protocol,omitempty"`
+	VerifyAddr           string   `yaml:"verify_addr,omitempty"`
+	TargetGroup          string   `yaml:"target_group,omitempty"`
+	Port                 int      `yaml:"port,omitempty"`
+	Revision             int64    `yaml:"authorization_revision"`
+	Generation           int64    `yaml:"deployment_generation"`
+	Topology             string   `yaml:"verify_topology,omitempty"`
+	AllowGreenfield      bool     `yaml:"allow_greenfield,omitempty"`
+	AllowExpiredBaseline bool     `yaml:"allow_expired_baseline,omitempty"`
 }
 
 func (b binding) hostname() string {
@@ -55,7 +55,10 @@ func (b binding) hostname() string {
 		return b.ServerName
 	}
 	// The bare apex isn't covered by a wildcard.
-	return strings.Replace(b.Domain, "*.", "www.", 1)
+	if strings.HasPrefix(b.Domain, "*.") {
+		return ""
+	}
+	return b.Domain
 }
 
 var groupName = regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$")
@@ -63,23 +66,7 @@ var hookName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,63}$")
 var executable = regexp.MustCompile("^/[a-zA-Z0-9_./+-]+$")
 var invalidConfig = errors.New("invalid or unsafe local configuration")
 
-// Managed jobs may use only root-controlled configuration and programs.
-// Check every parent so an unprivileged account cannot replace the file.
-func adminPath(path string) bool {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return false
-	}
-	for {
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
-			return false
-		}
-		if path == "/" {
-			return true
-		}
-		path = filepath.Dir(path)
-	}
-}
+func adminPath(path string) bool { return helper.AdminPath(path) }
 
 func trustedProgram(path string) bool {
 	if !executable.MatchString(path) || filepath.Clean(path) != path {

@@ -63,10 +63,14 @@ func generateCSR(dir, domain string, sans []string, algo string) ([]byte, error)
 		return nil, err
 	}
 	defer lock.Close()
-	return newCSR(dir, dns, algo)
+	pending := filepath.Join(dir, "pending")
+	if err := pendingDirectory(pending); err != nil {
+		return nil, err
+	}
+	return newCSR(filepath.Join(pending, uuid.NewString()), dns, algo)
 }
 
-func newCSR(dir string, dns []string, algo string) ([]byte, error) {
+func newCSR(pending string, dns []string, algo string) ([]byte, error) {
 	var err error
 	var key crypto.Signer
 	switch algo {
@@ -88,15 +92,8 @@ func newCSR(dir string, dns []string, algo string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	pending := filepath.Join(dir, "pending")
 	if err = pendingDirectory(pending); err != nil {
 		return nil, err
-	}
-	// A new private key invalidates the previous pending chain and order.
-	for _, name := range []string{"fullchain.pem", "csr.json"} {
-		if err = os.Remove(filepath.Join(pending, name)); err != nil && !os.IsNotExist(err) {
-			return nil, err
-		}
 	}
 	if err = save(filepath.Join(pending, "privkey.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk})); err != nil {
 		return nil, err
@@ -105,44 +102,103 @@ func newCSR(dir string, dns []string, algo string) ([]byte, error) {
 }
 
 func (a client) submitCSR(ctx context.Context, b binding, task c.AgentCSRTask) error {
+	req, err := prepareCSR(b, task)
+	if err != nil {
+		return err
+	}
+	var ack c.ActionResponse
+	return a.post(ctx, "csr", req, &ack)
+}
+
+// The operation/order ID is stable across leases. Never replace an existing
+// request's key, including after an ambiguous response from the control plane.
+func prepareCSR(b binding, task c.AgentCSRTask) (c.AgentCSRRequest, error) {
+	var req c.AgentCSRRequest
 	dns, err := names(b.Domain, b.Sans)
 	expected := slices.Clone(task.SANs)
 	slices.Sort(expected)
 	if err != nil || task.OrderID == uuid.Nil || task.BindingID == uuid.Nil || task.Domain != b.Domain || !slices.Equal(dns, expected) {
-		return mismatch
+		return req, mismatch
 	}
 	lock, err := lockDir(b.Dir)
 	if err != nil {
-		return err
+		return req, err
 	}
 	defer lock.Close()
-	pending := filepath.Join(b.Dir, "pending")
-	if err = pendingDirectory(pending); err != nil {
-		return err
+	base := filepath.Join(b.Dir, "pending")
+	if err = pendingDirectory(base); err != nil {
+		return req, err
 	}
+	pending := filepath.Join(base, task.OrderID.String())
 	file := filepath.Join(pending, "csr.json")
-	var req c.AgentCSRRequest
-	err = loadJSON(file, &req)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if req.OrderID != task.OrderID || req.BindingID != task.BindingID {
-		csr, err := newCSR(b.Dir, dns, task.KeyAlgorithm)
+	if info, e := os.Lstat(pending); e == nil {
+		if !info.IsDir() || info.Mode().Perm() != 0700 {
+			return req, invalidConfig
+		}
+		if err = loadJSON(file, &req); err != nil || req.OrderID != task.OrderID || req.BindingID != task.BindingID {
+			return req, mismatch
+		}
+	} else if os.IsNotExist(e) {
+		// Publish the key and CSR together so a crash cannot strand half an order.
+		tmp, err := os.MkdirTemp(base, ".csr-")
 		if err != nil {
-			return err
+			return req, err
+		}
+		defer os.RemoveAll(tmp)
+		csr, err := newCSR(tmp, dns, task.KeyAlgorithm)
+		if err != nil {
+			return req, err
 		}
 		block, _ := pem.Decode(csr)
 		parsed, err := x509.ParseCertificateRequest(block.Bytes)
 		if err != nil {
-			return err
+			return req, err
 		}
 		req = c.AgentCSRRequest{OrderID: task.OrderID, BindingID: task.BindingID, CSRPEM: string(csr), PublicKeySHA256: fmt.Sprintf("%x", sha256.Sum256(parsed.RawSubjectPublicKeyInfo))}
-		if err = saveJSON(file, req); err != nil {
-			return err
+		if err = saveJSON(filepath.Join(tmp, "csr.json"), req); err != nil {
+			return req, err
 		}
+		if err = os.Rename(tmp, pending); err != nil {
+			return req, err
+		}
+		return req, syncDir(base)
+	} else {
+		return req, e
 	}
-	var ack c.ActionResponse
-	return a.post(ctx, "csr", req, &ack)
+	block, rest := pem.Decode([]byte(req.CSRPEM))
+	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(block.Headers) != 0 || len(rest) != 0 || string(pem.EncodeToMemory(block)) != req.CSRPEM {
+		return req, mismatch
+	}
+	parsed, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil || parsed.CheckSignature() != nil || !slices.Equal(parsed.DNSNames, dns) ||
+		req.PublicKeySHA256 != fmt.Sprintf("%x", sha256.Sum256(parsed.RawSubjectPublicKeyInfo)) {
+		return req, mismatch
+	}
+	raw, err := readFile(filepath.Join(pending, "privkey.pem"), true)
+	if err != nil {
+		return req, err
+	}
+	keyBlock, _ := pem.Decode(raw)
+	if keyBlock == nil || keyBlock.Type != "PRIVATE KEY" {
+		return req, mismatch
+	}
+	key, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return req, mismatch
+	}
+	switch k := key.(type) {
+	case *ecdsa.PrivateKey:
+		if task.KeyAlgorithm != "ECDSA_P256" || k.Curve != elliptic.P256() || !k.PublicKey.Equal(parsed.PublicKey) {
+			return req, mismatch
+		}
+	case *rsa.PrivateKey:
+		if task.KeyAlgorithm != "RSA_2048" || k.N.BitLen() != 2048 || !k.PublicKey.Equal(parsed.PublicKey) {
+			return req, mismatch
+		}
+	default:
+		return req, mismatch
+	}
+	return req, nil
 }
 
 func serial(cert *x509.Certificate) string { return c.FormatSerial(cert.SerialNumber) }
@@ -161,36 +217,64 @@ func (a client) download(ctx context.Context, id uuid.UUID, l c.DeploymentLease)
 	return []byte(strings.TrimSpace(bundle.CertPEM) + "\n" + bundle.ChainPEM), nil
 }
 
-func (t target) ensureBundle(l c.DeploymentLease, roots *x509.CertPool) error {
-	pending := filepath.Join(t.Dir, "pending")
-	if err := pendingDirectory(pending); err != nil {
+// V1 has no order reference on the lease. In that case only, search local
+// requests by key. V2 tries the operation and order, then the old flat layout.
+func (t *target) ensureBundle(l c.DeploymentLease, roots *x509.CertPool) error {
+	base := filepath.Join(t.Dir, "pending")
+	if err := pendingDirectory(base); err != nil {
 		return err
 	}
-	path := filepath.Join(pending, "fullchain.pem")
-	keyPath := filepath.Join(pending, "privkey.pem")
-	if _, err := os.Lstat(path); err == nil {
-		if existing, rErr := readFile(path, false); rErr == nil {
-			if key, kErr := readFile(keyPath, true); kErr == nil {
-				if _, vErr := verifyBundle(t.binding, l, existing, key, roots); vErr == nil {
-					return nil
-				}
+	var dirs []string
+	if len(t.pendingIDs) == 0 {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if _, err := uuid.Parse(e.Name()); err == nil && e.IsDir() {
+				dirs = append(dirs, filepath.Join(base, e.Name()))
 			}
 		}
-	} else if !os.IsNotExist(err) {
-		return err
+	} else {
+		for _, id := range t.pendingIDs {
+			if id != nil && *id != uuid.Nil {
+				dirs = append(dirs, filepath.Join(base, id.String()))
+			}
+		}
 	}
-	chain, err := t.download()
-	if err != nil {
-		return err
+	dirs = append(dirs, base)
+	var chain []byte
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			continue
+		}
+		key, err := readFile(filepath.Join(dir, "privkey.pem"), true)
+		if err != nil {
+			continue
+		}
+		path := filepath.Join(dir, "fullchain.pem")
+		if cached, e := readFile(path, false); e == nil {
+			if _, e = verifyBundle(t.binding, l, cached, key, roots, dir); e == nil {
+				t.pending = dir
+				return nil
+			}
+		}
+		if chain == nil {
+			chain, err = t.download()
+			if err != nil {
+				return err
+			}
+			if t.beforeWrite != nil && !t.beforeWrite() {
+				return invalidConfig
+			}
+		}
+		if _, err = verifyBundle(t.binding, l, chain, key, roots, dir); err == nil {
+			t.pending = dir
+			return save(path, chain)
+		}
 	}
-	key, err := readFile(keyPath, true)
-	if err != nil {
-		return err
-	}
-	if _, err = verifyBundle(t.binding, l, chain, key, roots); err != nil {
-		return err
-	}
-	return save(path, chain)
+	return mismatch
 }
 
 func leaf(path string) (*x509.Certificate, error) {
@@ -207,7 +291,7 @@ func leaf(path string) (*x509.Certificate, error) {
 
 var mismatch = errors.New("certificate does not match binding or order")
 
-func verifyBundle(b binding, l c.DeploymentLease, chain, key []byte, roots *x509.CertPool) ([32]byte, error) {
+func verifyBundle(b binding, l c.DeploymentLease, chain, key []byte, roots *x509.CertPool, pending string) ([32]byte, error) {
 	var zero [32]byte
 	pair, err := tls.X509KeyPair(chain, key)
 	if err != nil {
@@ -216,6 +300,13 @@ func verifyBundle(b binding, l c.DeploymentLease, chain, key []byte, roots *x509
 	cert := pair.Leaf
 	if cert == nil || cert.IsCA || cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
 		return zero, mismatch
+	}
+	// Local CLI requests and legacy keys may predate the CSR journal.
+	var req c.AgentCSRRequest
+	if err := loadJSON(filepath.Join(pending, "csr.json"), &req); !os.IsNotExist(err) {
+		if err != nil || req.BindingID != l.BindingID || req.PublicKeySHA256 != fmt.Sprintf("%x", sha256.Sum256(cert.RawSubjectPublicKeyInfo)) {
+			return zero, mismatch
+		}
 	}
 	switch pub := cert.PublicKey.(type) {
 	case *ecdsa.PublicKey:
@@ -232,52 +323,44 @@ func verifyBundle(b binding, l c.DeploymentLease, chain, key []byte, roots *x509
 	dns, err := names(b.Domain, b.Sans)
 	actual := slices.Clone(cert.DNSNames)
 	slices.Sort(actual)
-	if err != nil || !slices.Equal(dns, actual) || len(cert.IPAddresses)+len(cert.URIs)+len(cert.EmailAddresses) != 0 {
+	if err != nil || b.hostname() == "" || !slices.Equal(dns, actual) || len(cert.IPAddresses)+len(cert.URIs)+len(cert.EmailAddresses) != 0 {
 		return zero, mismatch
 	}
 	pin := sha256.Sum256(cert.Raw)
 	if !strings.EqualFold(strings.ReplaceAll(l.TargetFingerprint, ":", ""), hex.EncodeToString(pin[:])) || c.NormalizeSerial(l.TargetSerial) != serial(cert) {
 		return zero, mismatch
 	}
-	pool, err := intermediates(chain)
-	if err != nil {
-		return zero, err
-	}
-	_, err = cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: pool, DNSName: b.hostname()})
-	return pin, err
-}
-
-// Only certificate PEM blocks may be copied to public release files.
-func intermediates(chain []byte) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	rest := bytes.TrimSpace(chain)
 	for i := 0; len(rest) > 0; i++ {
 		if !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, mismatch
+			return zero, mismatch
 		}
 		block, tail := pem.Decode(rest)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
-			bytes.Count(rest[:len(rest)-len(tail)], []byte("-----BEGIN ")) != 1 {
-			return nil, mismatch
+		if block == nil || block.Type != "CERTIFICATE" {
+			return zero, mismatch
 		}
 		ca, e := x509.ParseCertificate(block.Bytes)
 		if e != nil {
-			return nil, e
+			return zero, e
 		}
 		if i > 0 {
 			if !ca.IsCA {
-				return nil, mismatch
+				return zero, mismatch
 			}
 			pool.AddCert(ca)
 		}
 		rest = bytes.TrimSpace(tail)
 	}
-	return pool, nil
+	_, err = cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: pool, DNSName: b.hostname()})
+	return pin, err
 }
 
-func stage(b binding, l c.DeploymentLease, roots *x509.CertPool) (string, [32]byte, error) {
+func stage(b binding, l c.DeploymentLease, roots *x509.CertPool, pending string) (string, [32]byte, error) {
 	var zero [32]byte
-	pending := filepath.Join(b.Dir, "pending")
+	if pending == "" {
+		pending = filepath.Join(b.Dir, "pending")
+	}
 	key, err := readFile(filepath.Join(pending, "privkey.pem"), true)
 	if err != nil {
 		return "", zero, err
@@ -286,67 +369,53 @@ func stage(b binding, l c.DeploymentLease, roots *x509.CertPool) (string, [32]by
 	if err != nil {
 		return "", zero, err
 	}
-	pin, err := verifyBundle(b, l, chain, key, roots)
+	pin, err := verifyBundle(b, l, chain, key, roots, pending)
 	if err != nil {
 		return "", zero, err
 	}
-	release := filepath.Join("releases", l.RunID.String())
-	if err = b.writeRelease(release, chain, key, -1, -1); err != nil {
-		return "", zero, err
-	}
-	return release, pin, nil
-}
-
-func (b binding) writeRelease(release string, chain, key []byte, uid, gid int) error {
 	dir := filepath.Join(b.Dir, "releases")
-	if err := directory(dir); err != nil {
-		return err
+	if err = directory(dir); err != nil {
+		return "", zero, err
 	}
 	tmp, err := os.MkdirTemp(dir, ".stage-")
 	if err != nil {
-		return err
+		return "", zero, err
 	}
 	defer os.RemoveAll(tmp)
-	keyMode := os.FileMode(0600)
+	if err = os.Chmod(tmp, 0750); err != nil {
+		return "", zero, err
+	}
+	gid := -1
 	if b.TargetGroup != "" {
 		gid, err = groupID(b.TargetGroup)
 		if err != nil {
-			return err
+			return "", zero, err
 		}
-		keyMode = 0640
-		for _, path := range []string{b.Dir, dir} {
+		for _, path := range []string{b.Dir, dir, tmp} {
 			if err = os.Lchown(path, -1, gid); err != nil {
-				return err
+				return "", zero, err
 			}
 			if err = os.Chmod(path, 0750); err != nil {
-				return err
+				return "", zero, err
 			}
 		}
 	}
 	leaf, _ := pem.Decode(chain)
+	if leaf == nil {
+		return "", zero, invalidConfig
+	}
 	files := map[string][]byte{"privkey.pem": key, "fullchain.pem": chain, "cert.pem": pem.EncodeToMemory(leaf)}
 	if b.Target == "haproxy" {
 		files["combined.pem"] = bytes.Join([][]byte{chain, key}, []byte("\n"))
 	}
 	for name, data := range files {
-		mode := keyMode
-		if name == "fullchain.pem" || name == "cert.pem" {
-			mode = 0644
-		}
-		if err = saveOwned(filepath.Join(tmp, name), data, uid, gid, mode); err != nil {
-			return err
+		if err = saveForGroup(filepath.Join(tmp, name), data, gid); err != nil {
+			return "", zero, err
 		}
 	}
-	if uid >= 0 || gid >= 0 {
-		if err = os.Lchown(tmp, uid, gid); err != nil {
-			return err
-		}
-	}
-	if err = os.Chmod(tmp, 0750); err != nil {
-		return err
-	}
+	release := filepath.Join("releases", l.RunID.String())
 	if err = os.Rename(tmp, filepath.Join(b.Dir, release)); err != nil {
-		return err
+		return "", zero, err
 	}
-	return syncDir(dir)
+	return release, pin, syncDir(dir)
 }

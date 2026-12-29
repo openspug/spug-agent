@@ -23,6 +23,7 @@ const (
 
 var targetMinPatch = map[string]int{
 	"nginx":      0,
+	"caddy":      2,
 	"apache":     1,
 	"haproxy":    2,
 	"postfix":    2,
@@ -116,4 +117,33 @@ func SupportsTarget(version, target string, capabilities []string) bool {
 		got[i] = n
 	}
 	return slices.Compare(got[:], []int{1, 4, patch}) >= 0
+}
+
+// HasWildcard reports whether any domain name starts with a wildcard label.
+func HasWildcard(names []string) bool {
+	return slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, "*.") })
+}
+
+// VerificationEndpoint requires a concrete SNI for wildcard sites.
+// Only SMTP submission ports 25/587 use STARTTLS. Other endpoints use direct TLS.
+func VerificationEndpoint(domain, target, name string, port int) (string, int) {
+	if name == "" {
+		name = domain
+	}
+	name, err := NormalizeDomain(name)
+	if err != nil || strings.Contains(name, "*") || name != domain && (!strings.HasPrefix(domain, "*.") ||
+		!strings.HasSuffix(name, domain[1:]) || strings.Count(name, ".") != strings.Count(domain, ".")) {
+		return "", 0
+	}
+	ports := map[string][]int{
+		"nginx": {443}, "caddy": {443}, "apache": {443}, "haproxy": {443, 8443},
+		"postfix": {25, 587}, "dovecot": {993, 995}, "files_hook": {443, 8443, 25, 587, 465, 993, 995},
+	}[target]
+	if port == 0 && len(ports) > 0 {
+		port = ports[0]
+	}
+	if !slices.Contains(ports, port) {
+		return "", 0
+	}
+	return name, port
 }

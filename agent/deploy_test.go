@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,7 +35,7 @@ type fixture struct {
 func issue(t *testing.T, algo string) fixture {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "site")
-	csr, err := generateCSR(dir, host, nil, algo)
+	csr, err := newCSR(filepath.Join(dir, "pending"), []string{host}, algo)
 	must(t, err)
 	block, _ := pem.Decode(csr)
 	req, err := x509.ParseCertificateRequest(block.Bytes)
@@ -127,11 +126,7 @@ func TestAdapters(t *testing.T) {
 			f.Hook = "java"
 			m := new(fake)
 			target, r := f.execute(t, m)
-			commandsOK := slices.Equal(m.calls, []string{tc.check, tc.reload})
-			if tc.name == "apache" {
-				commandsOK = commandsOK || slices.Equal(m.calls, []string{tc.check, "systemctl reload httpd.service"})
-			}
-			if r.Status != "verified" || !commandsOK || len(m.pins) != 1 || m.pins[0] != f.newPin {
+			if r.Status != "verified" || !slices.Equal(m.calls, []string{tc.check, tc.reload}) || len(m.pins) != 1 || m.pins[0] != f.newPin {
 				t.Fatalf("%+v %+v", r, m)
 			}
 			cur, err := os.Readlink(filepath.Join(f.Dir, "current"))
@@ -218,19 +213,19 @@ func TestBundleValidation(t *testing.T) {
 	f := issue(t, "ECDSA_P256")
 	bad := f.binding
 	bad.Sans = []string{"other.example.com"}
-	if _, _, e := stage(bad, f.lease, f.roots); e == nil {
+	if _, _, e := stage(bad, f.lease, f.roots, ""); e == nil {
 		t.Fatal("SAN mismatch")
 	}
-	if _, _, e := stage(f.binding, f.lease, x509.NewCertPool()); e == nil {
+	if _, _, e := stage(f.binding, f.lease, x509.NewCertPool(), ""); e == nil {
 		t.Fatal("untrusted chain")
 	}
 	path := filepath.Join(f.Dir, "pending/fullchain.pem")
 	chain, err := readFile(path, false)
 	must(t, err)
-	_, err = generateCSR(f.Dir, host, nil, "ECDSA_P256")
+	_, err = newCSR(filepath.Join(f.Dir, "pending"), []string{host}, "ECDSA_P256")
 	must(t, err)
 	must(t, save(path, chain))
-	if _, _, e := stage(f.binding, f.lease, f.roots); e == nil {
+	if _, _, e := stage(f.binding, f.lease, f.roots, ""); e == nil {
 		t.Fatal("key mismatch")
 	}
 }
@@ -297,7 +292,7 @@ func TestWildcardConfig(t *testing.T) {
 		}
 		must(t, err)
 		b := cfg.Bindings[id]
-		if b.Dir != "/etc/ssl/spug/_wildcard.example.com" || host == "" && b.hostname() != "www.example.com" || host != "" && b.hostname() != host {
+		if b.Dir != "/etc/ssl/spug/_wildcard.example.com" || b.hostname() != host {
 			t.Fatal(b)
 		}
 	}
@@ -523,145 +518,5 @@ func TestInitBinding(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected duplicate domain with different binding ID to fail")
-	}
-}
-
-func TestInitBindingImport(t *testing.T) {
-	f := issue(t, "ECDSA_P256")
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "agent.yaml")
-	site := filepath.Join(dir, "site")
-	chain := filepath.Join(f.Dir, "releases/old/fullchain.pem")
-	key := filepath.Join(f.Dir, "releases/old/privkey.pem")
-	args := []string{"init-binding", "--binding-id", f.lease.BindingID.String(), "--domain", host,
-		"--target", "haproxy", "--config", cfgPath, "--site-dir", site, "--yes",
-		"--import-from-cert", chain, "--import-from-key", key}
-	must(t, Run(t.Context(), args))
-	cfg, err := readConfig(cfgPath)
-	must(t, err)
-	b := cfg.Bindings[f.lease.BindingID]
-	dest, leaf, err := b.baseline("current")
-	must(t, err)
-	if dest != "releases/backup" || sha256.Sum256(leaf.Raw) != f.oldPin || b.AllowGreenfield {
-		t.Fatal("unexpected imported baseline")
-	}
-	for name, mode := range map[string]os.FileMode{"privkey.pem": 0600, "combined.pem": 0600, "cert.pem": 0644, "fullchain.pem": 0644} {
-		info, err := os.Stat(filepath.Join(site, dest, name))
-		must(t, err)
-		if info.Mode().Perm() != mode {
-			t.Fatalf("%s: got %o, want %o", name, info.Mode().Perm(), mode)
-		}
-	}
-	if err = Run(t.Context(), args); err == nil {
-		t.Fatal("reimport overwrote current")
-	}
-	// A failed first managed reload must restore and verify the imported certificate.
-	for _, name := range []string{"fullchain.pem", "privkey.pem"} {
-		data, err := readFile(filepath.Join(f.Dir, "pending", name), name == "privkey.pem")
-		must(t, err)
-		must(t, save(filepath.Join(site, "pending", name), data))
-	}
-	f.binding = b
-	m := &fake{fail: []int{2}}
-	_, receipt := f.execute(t, m)
-	if receipt.Status != "rolled_back" || !slices.Equal(m.pins, [][32]byte{f.oldPin}) {
-		t.Fatalf("imported rollback failed: %+v", receipt)
-	}
-}
-
-func TestImportTargetGroup(t *testing.T) {
-	group, err := user.LookupGroupId(fmt.Sprint(os.Getegid()))
-	must(t, err)
-	f := issue(t, "ECDSA_P256")
-	root := t.TempDir()
-	opts := initBindingOptions{
-		ConfigPath: filepath.Join(root, "agent.yaml"), SiteDir: filepath.Join(root, "site"),
-		BindingID: f.lease.BindingID.String(), Domain: host, Target: "haproxy", TargetGroup: group.Name,
-		ImportFromCert: filepath.Join(f.Dir, "pending/fullchain.pem"),
-		ImportFromKey:  filepath.Join(f.Dir, "pending/privkey.pem"),
-		AuthRevision:   1, DeploymentGen: 1, Yes: true,
-	}
-	_, err = initBinding(opts)
-	must(t, err)
-	cfg, err := readConfig(opts.ConfigPath)
-	must(t, err)
-	b := cfg.Bindings[f.lease.BindingID]
-	_, _, err = b.baseline("current")
-	must(t, err)
-	for _, name := range []string{"privkey.pem", "combined.pem"} {
-		info, err := os.Stat(filepath.Join(b.Dir, "current", name))
-		must(t, err)
-		if info.Mode().Perm() != 0640 {
-			t.Fatalf("expected group-readable %s, got %o", name, info.Mode().Perm())
-		}
-	}
-	b.TargetGroup = ""
-	if _, _, err = b.baseline("current"); err == nil {
-		t.Fatal("group-readable private key accepted without target_group")
-	}
-}
-
-func TestInitBindingRejectsUnsafeImport(t *testing.T) {
-	source := issue(t, "ECDSA_P256")
-	cert := filepath.Join(source.Dir, "pending/fullchain.pem")
-	key := filepath.Join(source.Dir, "pending/privkey.pem")
-	dir := t.TempDir()
-	chain, err := readFile(cert, false)
-	must(t, err)
-	secret, err := readFile(key, true)
-	must(t, err)
-	mixed := filepath.Join(dir, "mixed.pem")
-	must(t, save(mixed, append(chain, secret...)))
-	public := filepath.Join(dir, "public.key")
-	must(t, save(public, secret))
-	must(t, os.Chmod(public, 0644))
-	symlink := filepath.Join(dir, "key-link")
-	must(t, os.Symlink(key, symlink))
-	for _, tc := range []struct {
-		name, cert, key, domain string
-		greenfield              bool
-	}{
-		{"no key", cert, "", host, false},
-		{"no chain", "", key, host, false},
-		{"greenfield", cert, key, host, true},
-		{"wrong host", cert, key, "other.example.com", false},
-		{"wrong key", cert, filepath.Join(issue(t, "ECDSA_P256").Dir, "pending/privkey.pem"), host, false},
-		{"private data in chain", mixed, key, host, false},
-		{"insecure key", cert, public, host, false},
-		{"symlink", cert, symlink, host, false},
-		{"existing backup", cert, key, host, false},
-		{"dangling current", cert, key, host, false},
-		{"unsafe pending", cert, key, host, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			opts := initBindingOptions{ConfigPath: filepath.Join(root, "agent.yaml"), SiteDir: filepath.Join(root, "site"),
-				BindingID: uuid.NewString(), Domain: tc.domain, AuthRevision: 1, DeploymentGen: 1, Yes: true,
-				ImportFromCert: tc.cert, ImportFromKey: tc.key, Greenfield: tc.greenfield}
-			current := filepath.Join(opts.SiteDir, "current")
-			backup := filepath.Join(opts.SiteDir, "releases/backup")
-			if tc.name == "existing backup" {
-				must(t, directory(backup))
-			}
-			if tc.name == "dangling current" {
-				must(t, directory(opts.SiteDir))
-				must(t, os.Symlink("releases/other", current))
-			}
-			if tc.name == "unsafe pending" {
-				must(t, directory(opts.SiteDir))
-				must(t, os.Symlink(root, filepath.Join(opts.SiteDir, "pending")))
-			}
-			if _, err := initBinding(opts); err == nil {
-				t.Fatal("unsafe import accepted")
-			}
-			for _, path := range []string{opts.ConfigPath, filepath.Join(backup, "privkey.pem"), filepath.Join(backup, "fullchain.pem")} {
-				if _, err := os.Lstat(path); !os.IsNotExist(err) {
-					t.Fatal("unexpected file", path)
-				}
-			}
-			if dest, err := os.Readlink(current); tc.name == "dangling current" && dest != "releases/other" || tc.name != "dangling current" && !os.IsNotExist(err) {
-				t.Fatal("current modified")
-			}
-		})
 	}
 }

@@ -1,8 +1,8 @@
 [Unit]
 Description=Spug SSL Agent
 Documentation=https://ssl.spug.dev/agent
-After=network-online.target
-Wants=network-online.target
+After=network-online.target spug-agent-helper.socket
+Wants=network-online.target spug-agent-helper.socket
 
 [Service]
 Type=simple
@@ -22,6 +22,7 @@ RestrictSUIDSGID=true
 LockPersonality=true
 UMask=0027
 ReadWritePaths=/var/lib/spug-agent /etc/ssl/spug
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

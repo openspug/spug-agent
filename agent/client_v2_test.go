@@ -1,0 +1,354 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/openspug/spug-agent/agent/helper"
+	c "github.com/openspug/spug-agent/internal/protocol"
+	signing "github.com/openspug/spug-agent/internal/protocol"
+)
+
+func TestV2Setup(t *testing.T) {
+	for _, mode := range []string{"managed", "readonly"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			must(t, os.Chmod(dir, 0700))
+			path := filepath.Join(dir, "agent.yaml")
+			cfg, err := setupConfig(path, true, mode, true, true, true)
+			must(t, err)
+			if cfg.Mode != mode || !cfg.Discover {
+				t.Fatal(cfg)
+			}
+			other, err := setupConfig(path, true, "managed", false, false, false)
+			must(t, err)
+			if other.Mode != mode || !other.Discover {
+				t.Fatal("implicit change", other)
+			}
+			a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				var enroll c.EnrollRequest
+				must(t, json.NewDecoder(r.Body).Decode(&enroll))
+				if r.URL.Path != "/agent/v1/enroll" || enroll.AgentMode != mode || enroll.AgentVersion != "2.0.0" {
+					t.Fatal(enroll.AgentMode)
+				}
+				json.NewEncoder(w).Encode(c.EnrollResponse{AgentID: uuid.New(), AgentMode: mode})
+			})
+			a.AgentMode = mode
+			must(t, a.enroll(t.Context(), dir, "edge", "one-time", capabilities(cfg)))
+			var saved identity
+			must(t, loadJSON(filepath.Join(dir, "identity.json"), &saved))
+			if saved != a.identity {
+				t.Fatal(saved)
+			}
+		})
+	}
+	d := capabilitiesDetail(config{Mode: "managed"}, true)
+	if !d["http_01"].Ready || d["files_hook"].Ready || d["files_hook"].Reason != "NO_NAMED_HOOK" {
+		t.Fatal(d)
+	}
+}
+
+func TestV2SignedTasks(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	mode := "managed"
+	policy := func() { must(t, save(path, []byte("agent_mode: "+mode+"\ndiscover_unmanaged_enabled: true\n"))) }
+	policy()
+	op := uuid.New()
+	task := c.AgentTaskV2{TaskID: op, OperationID: &op, SiteID: uuid.New(), BindingID: uuid.New(), LeaseID: uuid.New(), AuthorizationRevision: 3,
+		LocalVhostID: "edge", Domain: host, SANs: []string{host}, TargetType: "nginx", ConfigDigest: "digest", RecoveryMode: "http_only", KeyAlgorithm: "ECDSA_P256",
+		VerifyServerName: host, VerifyPort: 443, VerifyTopology: "direct_node", ExpiresAt: time.Now().Add(time.Minute), Type: "prepare_binding"}
+	var a client
+	var receipts []c.ReceiptV2Request
+	var csrs []c.AgentCSRV2Request
+	var beats []c.HeartbeatV2Request
+	var scans, verified int
+	var repairs []bool
+	rescan, authorized := false, true
+	guard := signing.NewNonceGuard(100)
+	a = testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		must(t, err)
+		sig, err := base64.StdEncoding.DecodeString(r.Header.Get("X-Signature"))
+		must(t, err)
+		msg := signing.AgentRequest{Method: r.Method, RequestURI: r.URL.RequestURI(), AgentID: r.Header.Get("X-Agent-ID"), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce"), Body: raw}
+		if !signing.VerifyAgentRequest(a.key.Public().(ed25519.PublicKey), msg, sig, time.Now(), guard) || bytes.Contains(raw, []byte("PRIVATE KEY")) {
+			t.Fatal("unsafe request")
+		}
+		enc := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/agent/v2/heartbeat":
+			var in c.HeartbeatV2Request
+			must(t, json.Unmarshal(raw, &in))
+			if in.AgentMode != mode || in.AgentVersion != "2.0.0" || !slices.Contains(in.Capabilities, "nginx") || in.CapabilitiesDetail["nginx"].AutoTakeoverReady != (mode == "managed") || slices.Contains(in.Capabilities, "http_01") != (mode == "managed") {
+				t.Fatal(in)
+			}
+			beats = append(beats, in)
+			enc.Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: mode}, DiscoverEnabled: true, RescanRequested: rescan})
+			return
+		case "/agent/v2/discovery":
+			var report c.DiscoveryV2Request
+			must(t, json.Unmarshal(raw, &report))
+			if report.SkippedCount != 2 || len(report.Services) != 1 || len(report.Diagnostics) != 1 || len(report.Certificates) != 1 || len(report.Sites) != 1 {
+				t.Fatal(report)
+			}
+			scans++
+		case "/agent/v2/tasks/poll":
+			if string(raw) != "{}" {
+				t.Fatal(string(raw))
+			}
+			enc.Encode(c.PollV2Response{Tasks: []c.AgentTaskV2{task}})
+			return
+		case "/agent/v2/leases/verify":
+			var in c.LeaseVerifyV2Request
+			must(t, json.Unmarshal(raw, &in))
+			if in.TaskID != task.TaskID || in.LeaseID != task.LeaseID || in.AuthorizationRevision != 3 || in.BindingID != task.BindingID || in.Type != task.Type {
+				t.Fatal(in)
+			}
+			verified++
+			enc.Encode(c.LeaseVerifyResponse{Authorized: authorized})
+			return
+		case "/agent/v2/csr":
+			var in c.AgentCSRV2Request
+			must(t, json.Unmarshal(raw, &in))
+			block, _ := pem.Decode([]byte(in.CSRPEM))
+			csr, err := x509.ParseCertificateRequest(block.Bytes)
+			must(t, err)
+			if csr.CheckSignature() != nil || in.PublicKeySHA256 != fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo)) || (in.OperationID == nil) == (in.OrderID == nil) || in.LeaseID != task.LeaseID {
+				t.Fatal("bad CSR")
+			}
+			csrs = append(csrs, in)
+		case "/agent/v2/tasks/" + task.TaskID.String() + "/receipt":
+			var in c.ReceiptV2Request
+			must(t, json.Unmarshal(raw, &in))
+			if in.LeaseID != task.LeaseID || in.Type != task.Type || in.BindingID != task.BindingID || in.AuthorizationRevision != 3 {
+				t.Fatal(in)
+			}
+			receipts = append(receipts, in)
+		default:
+			t.Fatal(r.URL.Path)
+		}
+		enc.Encode(c.ActionResponse{Status: "accepted"})
+	})
+	a.checkAdmin = func(string) bool { return true }
+	a.siteRoot = t.TempDir()
+	a.helperRPC = func(_ context.Context, method string, p helper.Params) (helper.Result, error) {
+		if method == "inspect_instances" {
+			return helper.Result{Ready: []string{"nginx"}, Report: c.DiscoveryV2Request{
+				ScanID: uuid.NewString(), Status: "partial", SkippedCount: 2, Diagnostics: []c.DiscoveryDiagnostic{{Code: "PARSE_ERROR", Count: 2}},
+				Services: []c.DiscoveredService{{InstanceID: "ng", Type: "nginx"}}, Certificates: []c.DiscoveredCertificate{{Fingerprint: strings.Repeat("a", 64)}},
+				Sites: []c.DiscoveredSiteV2{{DiscoveredSite: c.DiscoveredSite{Domain: host, LocalVhostID: "edge", TargetType: "nginx", HTTP01Eligible: new(true)}}},
+			}}, nil
+		}
+		if verified == 0 || p.BindingID != task.BindingID || p.LocalVhostID != "edge" {
+			t.Fatal("helper before lease", p)
+		}
+		switch method {
+		case "import_baseline":
+			must(t, directory(a.siteDir(p.SiteID)))
+			return helper.Result{SnapshotID: "snapshot", ConfigDigest: p.ConfigDigest}, nil
+		case "ensure_http01_route":
+			return helper.Result{}, nil
+		case "check_drift":
+			repairs = append(repairs, p.Repair)
+			if p.Repair {
+				return helper.Result{Status: "repaired"}, nil
+			}
+			return helper.Result{Status: "detected"}, nil
+		default:
+			t.Fatal(method)
+			return helper.Result{}, invalidConfig
+		}
+	}
+	step := func() {
+		t.Helper()
+		verified = 0
+		task.LeaseID = uuid.New()
+		must(t, a.cycle(t.Context(), dir, path, false))
+	}
+	step()
+	if len(receipts) != 1 || receipts[0].Status != "prepared" || receipts[0].SnapshotID != "snapshot" || receipts[0].BaselineFingerprint != "" || receipts[0].BaselineSerial != "" {
+		t.Fatal(receipts)
+	}
+	task.Type = "prepare_csr"
+	step()
+	keyPath := filepath.Join(a.siteDir(task.SiteID), "pending", op.String(), "privkey.pem")
+	key, err := readFile(keyPath, true)
+	must(t, err)
+	step()
+	order := uuid.New()
+	task.TaskID, task.OperationID, task.OrderID = order, nil, &order
+	step()
+	next, err := readFile(filepath.Join(a.siteDir(task.SiteID), "pending", order.String(), "privkey.pem"), true)
+	must(t, err)
+	same, err := readFile(keyPath, true)
+	must(t, err)
+	if len(csrs) != 3 || csrs[0].PublicKeySHA256 != csrs[1].PublicKeySHA256 || csrs[0].PublicKeySHA256 == csrs[2].PublicKeySHA256 || bytes.Equal(key, next) || !bytes.Equal(key, same) {
+		t.Fatal("order isolation/replay")
+	}
+	task.Type, task.TaskID, task.Token, task.KeyAuthorization = "http01_present", uuid.New(), "example_1", "example_1.thumb-print"
+	step()
+	task.Type = "http01_cleanup"
+	step()
+	task.Type, task.TaskID = "check_drift", task.BindingID
+	step()
+	if scans != 1 {
+		t.Fatal(scans)
+	}
+	rescan = true
+	a.nextHeartbeat = time.Time{}
+	step()
+	if scans != 2 || len(beats[1].DriftReports) != 1 || beats[1].DriftReports[0].Status != "repaired" {
+		t.Fatal(beats)
+	}
+	mode = "readonly"
+	policy()
+	a.nextHeartbeat = time.Time{}
+	step()
+	if !slices.Equal(repairs, []bool{true, true, false}) || len(beats[2].DriftReports) != 0 {
+		t.Fatal(repairs, beats)
+	}
+	for i, want := range []string{"prepared", "provisioned", "cleaned", "repaired", "repaired", "detected"} {
+		if receipts[i].Status != want {
+			t.Fatal(receipts)
+		}
+	}
+	authorized = false
+	if err = a.cycle(t.Context(), dir, path, false); err == nil || len(repairs) != 3 {
+		t.Fatal("unauthorized action")
+	}
+}
+
+func TestChallengeLifecycle(t *testing.T) {
+	dir, id := t.TempDir(), uuid.New()
+	for _, bad := range []string{"../x", "/temp", "x\x00y", ".", "x.y", "", "a+b", "ab="} {
+		if writeChallenge(dir, id, bad, bad+".thumb") == nil || removeChallenge(dir, id, bad) == nil {
+			t.Fatal(bad)
+		}
+	}
+	results := make(chan error, 2)
+	for _, name := range []string{"one", "two"} {
+		go func() { results <- writeChallenge(dir, id, name, name+".thumb") }()
+	}
+	must(t, <-results)
+	must(t, <-results)
+	parent := filepath.Join(dir, "http01", id.String(), ".well-known", "acme-challenge")
+	for path, want := range map[string]os.FileMode{parent: 0755, filepath.Join(parent, "two"): 0644} {
+		info, err := os.Stat(path)
+		must(t, err)
+		if info.Mode().Perm() != want {
+			t.Fatal(path, info.Mode())
+		}
+	}
+	must(t, removeChallenge(dir, id, "one"))
+	must(t, cleanChallenges(dir, time.Now().Add(14*time.Minute)))
+	if b, err := os.ReadFile(filepath.Join(parent, "two")); err != nil || string(b) != "two.thumb" {
+		t.Fatal(err)
+	}
+	must(t, cleanChallenges(dir, time.Now().Add(16*time.Minute)))
+	if _, err := os.Stat(filepath.Join(parent, "two")); !os.IsNotExist(err) {
+		t.Fatal("TTL")
+	}
+	outside := t.TempDir()
+	must(t, os.Symlink(outside, filepath.Join(parent, "one")))
+	if writeChallenge(dir, id, "one", "one.thumb") == nil || removeChallenge(dir, id, "one") == nil {
+		t.Fatal("followed link")
+	}
+	other := uuid.New()
+	must(t, os.Symlink(outside, filepath.Join(dir, "http01", other.String())))
+	if writeChallenge(dir, other, "one", "one.thumb") == nil {
+		t.Fatal("directory symlink")
+	}
+}
+
+func TestDiscoveryBatches(t *testing.T) {
+	now := time.Now()
+	report := c.DiscoveryV2Request{ScanID: uuid.NewString(), Status: "partial", FinishedAt: &now, SkippedCount: 2,
+		Services:     []c.DiscoveredService{{InstanceID: "ng", Type: "nginx"}},
+		Diagnostics:  []c.DiscoveryDiagnostic{{Code: "PARSE_ERROR", Count: 2}},
+		Certificates: []c.DiscoveredCertificate{{Fingerprint: strings.Repeat("a", 64)}}}
+	for i := range 6500 {
+		site := c.DiscoveredSite{Domain: fmt.Sprintf("web-%d.example.com", i), TargetType: "nginx", LocalVhostID: fmt.Sprintf("web-%d", i), ConfigDigest: strings.Repeat("b", 64)}
+		report.Sites = append(report.Sites, c.DiscoveredSiteV2{DiscoveredSite: site, InstanceID: "ng"})
+	}
+	var batches, sites, services, certs, diagnostics, skipped int
+	var finished bool
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var part c.DiscoveryV2Request
+		must(t, json.NewDecoder(r.Body).Decode(&part))
+		if finished || r.ContentLength > 1<<20 || r.URL.Path != "/agent/v2/discovery" || part.ScanID != report.ScanID || part.BatchID != fmt.Sprintf("batch-%d", batches) {
+			t.Fatal("invalid batch", part.BatchID, r.ContentLength)
+		}
+		finished = part.Status == report.Status && part.FinishedAt != nil
+		if !finished && (part.Status != "running" || part.FinishedAt != nil) {
+			t.Fatal(part.Status)
+		}
+		services += len(part.Services)
+		if services != 1 {
+			t.Fatal("expected service metadata before site data")
+		}
+		for _, site := range part.Sites {
+			if site.LocalVhostID != report.Sites[sites].LocalVhostID {
+				t.Fatal("out-of-order site")
+			}
+			sites++
+		}
+		batches++
+		certs += len(part.Certificates)
+		diagnostics += len(part.Diagnostics)
+		skipped += part.SkippedCount
+		json.NewEncoder(w).Encode(c.ActionResponse{Status: "accepted"})
+	})
+	must(t, a.sendDiscovery(t.Context(), report))
+	if batches < 2 || !finished || sites != len(report.Sites) || certs != 1 || diagnostics != 1 || skipped != 2 {
+		t.Fatal(batches, sites, certs, diagnostics, skipped)
+	}
+}
+
+func TestHeartbeatNoDowngradeOnError(t *testing.T) {
+	for _, status := range []int{401, 403, 500} {
+		a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/agent/v2/heartbeat" {
+				t.Fatal(r.URL.Path)
+			}
+			w.WriteHeader(status)
+		})
+		if err := a.syncV2(t.Context(), config{Mode: "managed"}, true); err != apiStatus(status) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDiscoveryOptOutKeepsRenewalCapabilities(t *testing.T) {
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var in c.HeartbeatV2Request
+		must(t, json.NewDecoder(r.Body).Decode(&in))
+		if r.URL.Path != "/agent/v2/heartbeat" || !slices.Contains(in.Capabilities, "http_01") || !in.CapabilitiesDetail["http_01"].Ready {
+			t.Fatal(r.URL.Path, in)
+		}
+		json.NewEncoder(w).Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: "managed"}, DiscoverEnabled: true, RescanRequested: true})
+	})
+	a.helperRPC = func(_ context.Context, method string, p helper.Params) (helper.Result, error) {
+		if method != "inspect_instances" || !p.ProbeOnly {
+			t.Fatal("unexpected scan")
+		}
+		return helper.Result{}, nil
+	}
+	must(t, a.syncV2(t.Context(), config{Mode: "managed"}, true))
+}

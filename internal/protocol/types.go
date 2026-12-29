@@ -24,16 +24,28 @@ type AgentView struct {
 	LastHeartbeatAt          time.Time        `json:"last_heartbeat_at"`
 	Capabilities             []string         `json:"capabilities"`
 	BindingCount             int              `json:"binding_count"`
-	DiscoveredSites          []DiscoveredSite `json:"discovered_sites"`
-	DiscoverUnmanagedEnabled bool             `json:"discover_unmanaged_enabled"`
+	DiscoveredSites          []DiscoveredSite            `json:"discovered_sites"`
+	DiscoverUnmanagedEnabled bool                        `json:"discover_unmanaged_enabled"`
+	EnrollmentSessionID      *uuid.UUID                  `json:"enrollment_session_id,omitempty"`
+	CapabilitiesDetail       map[string]CapabilityDetail `json:"capabilities_detail,omitempty"`
+	LastDiscoveryStatus      string                      `json:"last_discovery_status,omitempty"`
+	LastDiscoverySkipped     int                         `json:"last_discovery_skipped"`
+	LastDiscoveryDiagnostics []DiscoveryDiagnostic       `json:"last_discovery_diagnostics,omitempty"`
 }
 
 // DiscoveredSite defines one read-only discovered TLS site metadata entry.
 type DiscoveredSite struct {
-	Domain     string     `json:"domain"`
-	TargetType string     `json:"target_type"`
-	Conflict   *string    `json:"conflict,omitempty"`
-	NotAfter   *time.Time `json:"not_after"`
+	Domain         string     `json:"domain"`
+	TargetType     string     `json:"target_type"`
+	Conflict       *string    `json:"conflict,omitempty"`
+	NotAfter       *time.Time `json:"not_after"`
+	LocalVhostID   string     `json:"local_vhost_id,omitempty"`
+	Domains        []string   `json:"domains,omitempty"`
+	ConfigDigest   string     `json:"config_digest,omitempty"`
+	RecoveryMode   string     `json:"recovery_mode,omitempty"`
+	PanelType      string     `json:"panel_type,omitempty"`
+	ReloadStrategy string     `json:"reload_strategy,omitempty"`
+	HTTP01Eligible *bool      `json:"http01_eligible,omitempty"`
 }
 
 // EnrollRequest defines the V1 agent enrollment request payload.
@@ -45,6 +57,7 @@ type EnrollRequest struct {
 	AgentVersion     string   `json:"agent_version"`
 	Ed25519PublicKey []byte   `json:"ed25519_public_key"`
 	Capabilities     []string `json:"capabilities"`
+	AgentMode        string   `json:"agent_mode,omitempty"`
 }
 
 // EnrollResponse defines the V1 agent enrollment response payload.
@@ -155,4 +168,5 @@ type ReceiptRequest struct {
 	ErrorCode                *string   `json:"error_code,omitempty"`
 	ConfigFileBasename       *string   `json:"config_file_basename,omitempty"`
 	ErrorLineNumber          *int      `json:"error_line_number,omitempty"`
+	ServedFingerprintAfter   *string   `json:"served_fingerprint_after,omitempty"`
 }

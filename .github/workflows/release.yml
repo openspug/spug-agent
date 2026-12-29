@@ -61,8 +61,12 @@ jobs:
           files: |
             dist/downloads/spug-agent-linux-amd64
             dist/downloads/spug-agent-linux-arm64
+            dist/downloads/spug-agent-helper-linux-amd64
+            dist/downloads/spug-agent-helper-linux-arm64
             dist/downloads/install.sh
             dist/downloads/spug-agent.service
+            dist/downloads/spug-agent-helper.service
+            dist/downloads/spug-agent-helper.socket
             dist/downloads/SHA256SUMS
           body: |
             **Linux amd64 / arm64** · Verify the installer first. It checks the selected binary against this release's SHA256SUMS before installing.

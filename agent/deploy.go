@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,9 +51,10 @@ func (b binding) baseline(name string) (string, *x509.Certificate, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	cert, err := b.baselineLeaf(chain, key)
-	if err != nil {
-		return "", nil, err
+	pair, err := tls.X509KeyPair(chain, key)
+	if err != nil || pair.Leaf == nil || pair.Leaf.IsCA || pair.Leaf.VerifyHostname(b.hostname()) != nil ||
+		time.Now().Before(pair.Leaf.NotBefore) || !b.AllowExpiredBaseline && !time.Now().Before(pair.Leaf.NotAfter) {
+		return "", nil, invalidConfig
 	}
 	if b.Target == "haproxy" {
 		pem, err := readWithGroup(filepath.Join(release, "combined.pem"), true, b.TargetGroup)
@@ -59,27 +62,26 @@ func (b binding) baseline(name string) (string, *x509.Certificate, error) {
 			return "", nil, err
 		}
 		combined, err := tls.X509KeyPair(pem, pem)
-		if err != nil || !cert.Equal(combined.Leaf) {
+		if err != nil || !pair.Leaf.Equal(combined.Leaf) {
 			return "", nil, invalidConfig
 		}
 	}
-	return dest, cert, nil
-}
-
-func (b binding) baselineLeaf(chain, key []byte) (*x509.Certificate, error) {
-	pair, err := tls.X509KeyPair(chain, key)
-	if err != nil || pair.Leaf == nil || pair.Leaf.VerifyHostname(b.hostname()) != nil ||
-		time.Now().Before(pair.Leaf.NotBefore) || !time.Now().Before(pair.Leaf.NotAfter) {
-		return nil, invalidConfig
-	}
-	return pair.Leaf, nil
+	return dest, pair.Leaf, nil
 }
 
 // greenfieldState reports whether a site directory is eligible for safe first-time
 // certificate initialization without an existing TLS certificate.
 // Existing directories containing a certificate are NEVER treated as greenfield.
-func greenfieldState(dir string, allowGreenfield bool) (string, bool) {
-	if !allowGreenfield {
+func greenfieldState(dir string, allowGreenfield bool, names ...string) (string, bool) {
+	var name string
+	if len(names) > 0 {
+		name = names[0]
+	}
+	return greenfieldAt(dir, allowGreenfield, name, "443")
+}
+
+func greenfieldAt(dir string, allowGreenfield bool, name, port string) (string, bool) {
+	if !allowGreenfield || servesTLS(name, port) {
 		return "", false
 	}
 	dest, err := os.Readlink(filepath.Join(dir, "current"))
@@ -98,6 +100,27 @@ func greenfieldState(dir string, allowGreenfield bool) (string, bool) {
 		return "", false
 	}
 	return dest, true
+}
+
+// Even an expired, untrusted or mismatched live certificate needs a
+// restorable baseline. Never send application data on this probe.
+func servesTLS(name, port string) bool {
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		// An mTLS server may present a certificate and then reject our client.
+		live := false
+		cfg := &tls.Config{ServerName: name, InsecureSkipVerify: true, VerifyConnection: func(st tls.ConnectionState) error {
+			live = len(st.PeerCertificates) > 0
+			return nil
+		}}
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", net.JoinHostPort(host, port), cfg)
+		if err == nil {
+			conn.Close()
+		}
+		if live {
+			return true
+		}
+	}
+	return false
 }
 
 func (t target) restoreGreenfield(old string, r *c.ReceiptRequest) {
@@ -128,20 +151,42 @@ func (t target) restore(ctx context.Context, old string, cert *x509.Certificate,
 	defer cancel()
 	restored := link(t.Dir, "current", old) == nil && syncDir(t.Dir) == nil
 	r.SymlinkRestored = &restored
-	if restored && reload {
-		r.ReloadRestored = new(t.action(ctx, 1) == nil)
+	configRestored := restored
+	if restored && t.managed != nil {
+		configRestored = t.managed.restore(ctx, reload) == nil
+		if reload {
+			r.ReloadRestored = &configRestored
+		}
+	} else if restored && reload {
+		configRestored = t.action(ctx, 1) == nil
+		r.ReloadRestored = &configRestored
 	}
-	ok := t.verify(ctx, sha256.Sum256(cert.Raw)) == nil
+	pin := sha256.Sum256(cert.Raw)
+	expired := !time.Now().Before(cert.NotAfter)
+	if expired && t.AllowExpiredBaseline {
+		if local, ok := t.verifier.(localVerifier); ok {
+			local.allowExpiredPin = &pin
+			t.verifier = local
+		}
+	}
+	// A running worker may still serve the old leaf while the on-disk
+	// configuration is broken. It cannot attest to a failed restoration.
+	ok := (t.managed == nil || configRestored) && t.verify(ctx, pin) == nil
 	r.LocalRollbackHandshakeOK = &ok
 	if ok {
 		r.ServedSerialAfter = new(serial(cert))
+		r.ServedFingerprintAfter = new(fmt.Sprintf("%x", pin))
 	}
-	if !restored || !ok || reload && !*r.ReloadRestored {
-		r.Status = "rollback_failed"
-		r.CommitStatus = "critical_unverified"
-	} else {
-		r.Status = "rolled_back"
-		r.CommitStatus = "rolled_back"
+	switch {
+	case !ok || !configRestored:
+		r.Status, r.CommitStatus = "rollback_failed", "critical_unverified"
+	case expired && t.AllowExpiredBaseline:
+		if *r.FailedStage == "preflight" {
+			r.FailedStage = new("rollback")
+		}
+		r.Status, r.CommitStatus = "restored_expired", "restored_expired"
+	default:
+		r.Status, r.CommitStatus = "rolled_back", "rolled_back"
 	}
 }
 
@@ -162,14 +207,17 @@ func (t target) deploy(ctx context.Context, l c.DeploymentLease, roots *x509.Cer
 			return failure(l, "download_bundle", "INVALID_BUNDLE")
 		}
 	}
-	release, pin, err := stage(t.binding, l, roots)
+	release, pin, err := stage(t.binding, l, roots, t.pending)
 	if err != nil {
 		return failure(l, "crypto_verify", "INVALID_BUNDLE")
 	}
 	old, cert, err := t.baseline("current")
+	if err == nil && t.managed != nil && !t.managed.acceptBaseline(cert) {
+		return failure(l, "preflight", "BASELINE_MISMATCH")
+	}
 	greenfield := false
 	if err != nil {
-		if initOld, ok := greenfieldState(t.Dir, t.AllowGreenfield); ok {
+		if initOld, ok := greenfieldState(t.Dir, t.AllowGreenfield, t.hostname()); ok {
 			greenfield = true
 			old = initOld
 			cert = nil
@@ -196,7 +244,17 @@ func (t target) deploy(ctx context.Context, l c.DeploymentLease, roots *x509.Cer
 		_ = checkpoint("rollback") // Never delay restoration on a journal failure.
 		if greenfield {
 			t.restoreGreenfield(old, &r)
-			if reload {
+			if t.managed != nil && t.managed.params.LocalVhostID != "" {
+				restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+				defer cancel()
+				ok := *r.SymlinkRestored && t.managed.restore(restoreCtx, reload) == nil
+				if reload {
+					r.ReloadRestored = &ok
+				}
+				if !ok {
+					r.Status, r.CommitStatus, r.LocalRollbackHandshakeOK = "rollback_failed", "critical_unverified", new(false)
+				}
+			} else if reload {
 				// No previous TLS release exists to reload or verify.
 				r.Status, r.CommitStatus, r.ReloadRestored = "rollback_failed", "critical_unverified", new(false)
 			}
@@ -210,6 +268,9 @@ func (t target) deploy(ctx context.Context, l c.DeploymentLease, roots *x509.Cer
 	}
 	if checkpoint("config_test") != nil {
 		return rollback("config_test", "JOURNAL_FAILED", false)
+	}
+	if t.managed != nil && t.managed.params.LocalVhostID != "" && !valid() {
+		return rollback("config_test", c.ErrStaleDeploymentContext, false)
 	}
 	if err = t.action(ctx, 0); err != nil {
 		r := rollback("config_test", "CONFIG_TEST_FAILED", false)
