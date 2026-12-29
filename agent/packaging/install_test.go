@@ -28,7 +28,7 @@ func TestHelperUnit(t *testing.T) {
 	for _, line := range []string{
 		"User=root", "Group=root", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
 		"IPAddressDeny=any", "IPAddressAllow=127.0.0.0/8 ::1/128",
-		"CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL",
+		"CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL CAP_NET_BIND_SERVICE",
 		"NoNewPrivileges=true", "PrivateTmp=true", "ProtectHome=true", "ProtectSystem=strict",
 		"ProtectKernelTunables=true", "ProtectKernelModules=true", "ProtectControlGroups=true",
 		"RestrictSUIDSGID=true", "LockPersonality=true", "UMask=0077",
@@ -41,6 +41,48 @@ func TestHelperUnit(t *testing.T) {
 	socket := read(t, "spug-agent-helper.socket")
 	if !strings.Contains(socket, "\nSocketUser=spug-agent\n") || !strings.Contains(socket, "\nSocketMode=0600\n") {
 		t.Fatal("helper socket permissions changed")
+	}
+}
+
+func TestAgentUnitAndState(t *testing.T) {
+	script := read(t, "install.sh")
+	unit := read(t, "spug-agent.service")
+	if !strings.Contains(script, "spug-agent.service\" <<'UNIT'\n"+unit+"UNIT\n") {
+		t.Fatal("installer and packaged agent unit differ")
+	}
+	for _, line := range []string{
+		"UMask=0027",
+		"ReadWritePaths=/var/lib/spug-agent /var/lib/spug-http01 /etc/ssl/spug",
+		"ReadOnlyPaths=/var/lib/spug-agent/snapshots",
+	} {
+		if !strings.Contains(unit, "\n"+line+"\n") {
+			t.Errorf("missing %s", line)
+		}
+	}
+	for _, line := range []string{
+		"install -d -m 0750 -o spug-agent -g spug-agent /var/lib/spug-agent",
+		"install -d -m 0700 -o root -g root /var/lib/spug-agent/snapshots",
+		"install -d -m 0755 -o spug-agent -g spug-agent /var/lib/spug-http01",
+	} {
+		if !strings.Contains(script, "\n"+line+"\n") {
+			t.Errorf("missing %s", line)
+		}
+	}
+	_, checks, found := strings.Cut(script, "install -d -m 0700 -o root -g root /etc/spug/managed\n")
+	checks, _, end := strings.Cut(checks, "install -d -m 0750")
+	if !found || !end {
+		t.Fatal("directory checks missing")
+	}
+	dir := t.TempDir()
+	if err := os.Symlink("missing", filepath.Join(dir, "spug-http01")); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-s")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader("set -eu\nfail() { echo \"$*\"; exit 1; }\n" +
+		strings.NewReplacer("/var/lib/", "./", "/var", "./var", "/etc", "./etc").Replace(checks))
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "refusing symlink at ./spug-http01") {
+		t.Fatalf("expected refusal of public root symlink: %v %s", err, out)
 	}
 }
 

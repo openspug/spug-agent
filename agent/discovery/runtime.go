@@ -149,6 +149,8 @@ func ConfigTestFailure(stderr []byte, err error) ProbeError {
 	}
 	msg := strings.ToLower(string(stderr))
 	switch {
+	case strings.Contains(msg, "bind()") && strings.Contains(msg, "permission denied"):
+		failure.Code = "CONFIG_TEST_BIND_DENIED"
 	case strings.Contains(msg, "host not found in upstream"):
 		failure.Code = "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND"
 		if m := upstreamHost.FindSubmatch(stderr); m != nil {

@@ -21,7 +21,8 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 UMask=0027
-ReadWritePaths=/var/lib/spug-agent /etc/ssl/spug
+ReadWritePaths=/var/lib/spug-agent /var/lib/spug-http01 /etc/ssl/spug
+ReadOnlyPaths=/var/lib/spug-agent/snapshots
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]

@@ -20,17 +20,38 @@ func validChallenge(token, body string) bool {
 	return ok && challengeToken.MatchString(token) && challengeToken.MatchString(key)
 }
 
+func challengeRoot(state string) (rootDir string, parts []string) {
+	if filepath.Clean(state) == defaultStateDir {
+		return "/var/lib/spug-http01", nil
+	}
+	return state, []string{"http01"}
+}
+
+func challengeBase(state string) string {
+	root, parts := challengeRoot(state)
+	return filepath.Join(root, filepath.Join(parts...))
+}
+
 // Pin each directory before descending. Never follow a path supplied by a
 // task, or a symlink planted in the public challenge hierarchy.
 func challengeDir(state string, id uuid.UUID, create bool) (*os.Root, error) {
 	if id == uuid.Nil {
 		return nil, invalidConfig
 	}
-	root, err := os.OpenRoot(state)
+	rootDir, parts := challengeRoot(state)
+	// OpenRoot follows a symlink at its starting path.
+	info, err := os.Lstat(rootDir)
 	if err != nil {
 		return nil, err
 	}
-	for _, part := range []string{"http01", id.String(), ".well-known", "acme-challenge"} {
+	if !info.IsDir() || info.Mode()&0022 != 0 {
+		return nil, invalidConfig
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range append(parts, id.String(), ".well-known", "acme-challenge") {
 		if create {
 			if err = root.Mkdir(part, 0755); err != nil && !os.IsExist(err) {
 				root.Close()
@@ -119,7 +140,7 @@ func removeChallenge(state string, id uuid.UUID, token string) error {
 }
 
 func cleanChallenges(state string, now time.Time) error {
-	base := filepath.Join(state, "http01")
+	base := challengeBase(state)
 	info, err := os.Lstat(base)
 	if os.IsNotExist(err) {
 		return nil

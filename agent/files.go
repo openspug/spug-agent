@@ -19,15 +19,6 @@ func directory(dir string) error {
 	if err != nil || !info.IsDir() {
 		return errors.New("unsafe directory")
 	}
-	// Web workers may traverse the state root. Only root and the dedicated
-	// service group can create entries, and root-owned snapshots are sticky.
-	if dir == defaultStateDir && info.Mode().Perm() == 0771 && info.Mode()&os.ModeSticky != 0 {
-		stat := info.Sys().(*syscall.Stat_t)
-		gid, err := groupID("spug-agent")
-		if err == nil && stat.Uid == 0 && int(stat.Gid) == gid {
-			return nil
-		}
-	}
 	if info.Mode()&0027 != 0 {
 		return errors.New("unsafe directory")
 	}

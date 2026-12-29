@@ -70,24 +70,32 @@ func find(t *testing.T, inv Inventory, host string) c.DiscoveredSiteV2 {
 func TestPanelExpiredRecovery(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	check(t, err)
-	const host = "huamu-micro-api.yanglaoguanjia.cn"
-	const certDir = "/www/server/panel/vhost/cert/" + host
+	const host = "panel-api.example.com"
+	const certBase = "/www/server/panel/vhost/cert/" + host
+	const vhosts = "/www/server/panel/vhost/nginx"
 	const bin = "/www/server/nginx/sbin/nginx"
 	const conf = "/www/server/nginx/conf/nginx.conf"
 	put(t, root, "/www/server/panel/BT-Panel", "")
 	put(t, root, conf, "http { include /www/server/panel/vhost/nginx/*.conf; }")
-	put(t, root, "/www/server/panel/vhost/nginx/"+host+".conf", `server {
+	path := put(t, root, vhosts+"/"+host+".conf", `server {
 	listen 80; listen 443 ssl;
 	server_name `+host+`;
+	include `+vhosts+`/well-known/`+host+`.conf;
+	if ($server_port !~ 443){ rewrite ^(/.*)$ https://$host$1 permanent; }
 	location ~ /\. { deny all; }
-	ssl_certificate `+certDir+`/fullchain.pem;
-	ssl_certificate_key `+certDir+`/privkey.pem;
+	ssl_certificate `+certBase+`.pem;
+	ssl_certificate_key `+certBase+`.key;
+	include `+vhosts+`/proxy/`+host+`/*.conf;
 }`)
+	check(t, os.Chmod(path, 0600))
+	wellKnown := put(t, root, vhosts+"/well-known/"+host+".conf", "location ^~ /.well-known/ { allow all; }")
+	proxy := put(t, root, vhosts+"/proxy/"+host+"/app.conf", "location ^~ / { proxy_pass http://upstream.example.com; }")
 	leaf := certificate(t, host, 1, false)
-	put(t, root, certDir+"/fullchain.pem", leaf)
-	put(t, root, certDir+"/copy.pem", leaf)
-	put(t, root, certDir+"/privkey.pem", "-----BEGIN PRIVATE KEY-----\nSECRET\n")
-	put(t, root, certDir+"/history/older.crt", certificate(t, host, 2, false))
+	cert := put(t, root, certBase+".pem", leaf)
+	put(t, root, certBase+"/fullchain.pem", leaf)
+	key := put(t, root, certBase+".key", "-----BEGIN PRIVATE KEY-----\nSECRET\n")
+	check(t, os.Chmod(key, 0644))
+	put(t, root, certBase+"/history/older.crt", certificate(t, host, 2, false))
 	symlink(t, root, "/proc/200/exe", bin)
 	put(t, root, "/proc/200/cmdline", "nginx: master process "+bin+" -c "+conf)
 	put(t, root, "/proc/1/net/tcp", "1: 00000000:01BB 00000000:0000 0A 0 0 0 0 0 1452\n")
@@ -96,6 +104,15 @@ func TestPanelExpiredRecovery(t *testing.T) {
 	check(t, os.Chmod(exe, 0755))
 	inv := Scan(root)
 	site := find(t, inv, host)
+	v := inv.Vhosts[site.LocalVhostID]
+	if v.Path != path || !slices.Equal(v.CertFiles, []string{cert}) || !slices.Equal(v.KeyFiles, []string{key}) {
+		t.Fatalf("unexpected panel file mapping: %+v", v)
+	}
+	for _, include := range []string{wellKnown, proxy} {
+		if !slices.ContainsFunc(v.Directives, func(d Directive) bool { return d.Path == include && d.Name == "location" }) {
+			t.Fatalf("missing included location from %s", include)
+		}
+	}
 	i := inv.Instances[site.InstanceID]
 	if i.MasterPID != 200 || i.MainPID != 0 || i.Config != filepath.Join(root, conf) || i.Binary != exe || !slices.Equal(i.Listeners, []int{443}) {
 		t.Fatalf("runtime %+v", i)
@@ -396,6 +413,9 @@ func TestIncludeFailureIsolation(t *testing.T) {
 
 func TestProbeFailuresBoundedAndSanitized(t *testing.T) {
 	for msg, want := range map[string]string{
+		"nginx: [emerg] bind() to 0.0.0.0:888 failed (13: Permission denied)":  "CONFIG_TEST_BIND_DENIED",
+		"BIND() to [::]:443 failed (13: PERMISSION DENIED)":                    "CONFIG_TEST_BIND_DENIED",
+		"bind() to [::]:443 failed (98: Address already in use)":               "CONFIG_TEST_FAILED",
 		"mkdir() /private/client_body_temp failed (30: Read-only file system)": "CONFIG_TEST_ROFS",
 		"open /secret/server.log (13: Permission denied)":                      "CONFIG_TEST_ROFS",
 		"host not found in upstream private.example.com":                       "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND",
@@ -418,8 +438,8 @@ func TestProbeFailuresBoundedAndSanitized(t *testing.T) {
 }
 
 func TestProbeFailureEvidence(t *testing.T) {
-	const msg = `nginx: [emerg] host not found in upstream "laoyouji-api.longzai.net.cn" in /www/server/panel/vhost/nginx/proxy/huamu-portal.yanglaoguanjia.cn/83d34c6a_huamu-portal.yanglaoguanjia.cn.conf:6`
-	want := ProbeError{Code: "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND", ErrorFile: "83d34c6a_huamu-portal.yanglaoguanjia.cn.conf", ErrorLine: 6, ErrorTarget: "laoyouji-api.longzai.net.cn"}
+	const msg = `nginx: [emerg] host not found in upstream "upstream-api.example.com" in /www/server/panel/vhost/nginx/proxy/panel-portal.example.com/83d34c6a_panel-portal.example.com.conf:6`
+	want := ProbeError{Code: "CONFIG_TEST_UPSTREAM_HOST_NOT_FOUND", ErrorFile: "83d34c6a_panel-portal.example.com.conf", ErrorLine: 6, ErrorTarget: "upstream-api.example.com"}
 	if got := ConfigTestFailure([]byte(msg), nil); got != want {
 		t.Fatal(got)
 	}
@@ -478,7 +498,7 @@ func TestHTTPOnlyPanelDriftKeepsIdentity(t *testing.T) {
 	const file = "/opt/1panel/www/conf.d/site.conf"
 	put(t, root, file, original)
 	before := find(t, Scan(root), "panel.example.com")
-	put(t, root, "/etc/spug/managed/target/http01.conf", "location ^~ /.well-known/acme-challenge/ { root /var/lib/spug-agent/http01/target; }")
+	put(t, root, "/etc/spug/managed/target/http01.conf", "location ^~ /.well-known/acme-challenge/ { root /var/lib/spug-http01/target; }")
 	put(t, root, file, strings.Replace(original, "{", "{ include /etc/spug/managed/target/http01.conf;", 1))
 	after := find(t, Scan(root), "panel.example.com")
 	put(t, root, file, "# updated by panel\n"+original)

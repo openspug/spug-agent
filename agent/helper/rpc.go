@@ -199,7 +199,7 @@ func Serve(socket string) error {
 	if uid <= 0 || gid <= 0 || e1 != nil || e2 != nil {
 		return errors.New("invalid service account")
 	}
-	s := service{root: "/", uid: uid, gid: gid, run: run}
+	s := service{root: "/", uid: uid, gid: gid, run: run, signalMaster: signalNginxMaster}
 	if _, err := s.config(); err != nil {
 		return err
 	}

@@ -28,9 +28,10 @@ const (
 )
 
 type service struct {
-	root     string
-	uid, gid int
-	run      func(string, ...string) ([]byte, error)
+	root         string
+	uid, gid     int
+	run          func(string, ...string) ([]byte, error)
+	signalMaster func(discovery.Instance, syscall.Signal) (bool, error)
 }
 
 type config struct {

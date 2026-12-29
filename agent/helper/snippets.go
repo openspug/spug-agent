@@ -14,7 +14,7 @@ import (
 const challenge = "/.well-known/acme-challenge/"
 
 func (b *binding) httpSnippet(apache bool) []byte {
-	root := "/var/lib/spug-agent/http01/" + b.id
+	root := "/var/lib/spug-http01/" + b.id
 	if apache {
 		return []byte(fmt.Sprintf(`<IfModule mod_proxy.c>
     ProxyPass /.well-known/acme-challenge/ !
@@ -96,6 +96,9 @@ func redirect(d discovery.Directive) bool {
 	return d.Name == "return" && len(d.Args) == 2 && (d.Args[0] == "301" || d.Args[0] == "302") && strings.HasPrefix(d.Args[1], "https://")
 }
 
+// This Baota server-level rewrite runs before nginx selects the challenge location.
+var baotaRedirect = regexp.MustCompile(`^if\s*\(\$server_port\s+!~\s+443\)\s*\{\s*rewrite\s+\^\(/\.\*\)\$\s+https://\$host\$1\s+permanent\s*;\s*\}$`)
+
 func routeEdits(v discovery.Vhost, raw []byte, include string) ([]edit, error) {
 	if !slices.Contains(v.Site.Listeners, 80) {
 		return nil, failure("HTTP01_NO_LISTENER")
@@ -103,6 +106,11 @@ func routeEdits(v discovery.Vhost, raw []byte, include string) ([]edit, error) {
 	var edits []edit
 	hasLocation := slices.ContainsFunc(v.Directives, func(d discovery.Directive) bool { return d.Name == "location" })
 	for _, d := range v.Directives {
+		if d.Name == "if" && d.Path == v.Path && d.Start >= v.Open && d.End <= v.Close && baotaRedirect.Match(raw[d.Start:d.End]) {
+			line := strings.Replace(string(raw[d.Start:d.End]), "^(/.*)$", "^(/(?![.]well-known/acme-challenge/).*)$", 1)
+			edits = append(edits, edit{d.Start, d.End, line})
+			continue
+		}
 		if !redirect(d) {
 			continue
 		}
@@ -119,7 +127,10 @@ func routeEdits(v discovery.Vhost, raw []byte, include string) ([]edit, error) {
 		}
 		edits = append(edits, edit{d.Start, d.End, wrapped})
 	}
-	return append(edits, edit{v.Open, v.Open, "\n    " + include + "\n"}), nil
+	if !hasInclude(v, include) {
+		edits = append(edits, edit{v.Open, v.Open, "\n    " + include + "\n"})
+	}
+	return edits, nil
 }
 
 func certEdits(v discovery.Vhost, include string) ([]edit, error) {
@@ -196,14 +207,11 @@ func (b *binding) render(before snapshot, v discovery.Vhost, all map[string]disc
 	raw := before.Original
 	if http {
 		next.HTTP = b.httpSnippet(apache)
-		line := b.include("http01", apache)
-		if !hasInclude(v, line) {
-			changes, err := routeEdits(v, raw, line)
-			if err != nil {
-				return snapshot{}, err
-			}
-			edits = append(edits, changes...)
+		changes, err := routeEdits(v, raw, b.include("http01", apache))
+		if err != nil {
+			return snapshot{}, err
 		}
+		edits = append(edits, changes...)
 	}
 	if tls {
 		next.TLS = b.tlsSnippet(apache)

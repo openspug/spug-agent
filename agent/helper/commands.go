@@ -45,6 +45,13 @@ func (s *service) systemctl() string {
 	return filepath.Join(s.root, "usr/bin/systemctl")
 }
 
+func signalNginxMaster(i discovery.Instance, sig syscall.Signal) (bool, error) {
+	if !i.VerifiedNginxMaster() {
+		return false, nil
+	}
+	return true, syscall.Kill(i.MasterPID, sig)
+}
+
 func (s *service) action(i discovery.Instance, reload bool, out *Result) error {
 	if !s.trusted(i.Config) {
 		return unsafe
@@ -113,11 +120,14 @@ func (s *service) action(i discovery.Instance, reload bool, out *Result) error {
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&0111 == 0 || !s.trusted(path) {
 		return failure("UNTRUSTED_PROGRAM")
 	}
-	if reload && i.Type == "nginx" && i.MainPID == 0 && i.MasterPID > 0 && s.root == "/" && i.VerifiedNginxMaster() {
-		if syscall.Kill(i.MasterPID, syscall.SIGHUP) != nil {
+	if reload && i.Type == "nginx" && i.MainPID == 0 && i.MasterPID > 0 && s.signalMaster != nil {
+		sent, err := s.signalMaster(i, syscall.SIGHUP)
+		if err != nil {
 			return failure("RELOAD_FAILED")
 		}
-		return nil
+		if sent {
+			return nil
+		}
 	}
 	output, err := s.run(path, args...)
 	if err == nil {

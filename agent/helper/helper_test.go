@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -370,20 +371,119 @@ func TestImportAndRestoreExpired(t *testing.T) {
 	}
 }
 
+func TestBaotaExpiredTakeover(t *testing.T) {
+	const source = `server {
+    listen 80;
+    listen 443 ssl;
+    server_name api.example.com;
+    include /www/server/panel/vhost/nginx/well-known/api.example.com.conf;
+    if ($server_port !~ 443){ rewrite ^(/.*)$ https://$host$1 permanent; }
+    ssl_certificate /www/server/panel/vhost/cert/api.example.com.pem;
+    ssl_certificate_key /www/server/panel/vhost/cert/api.example.com.key;
+    include /www/server/panel/vhost/nginx/proxy/api.example.com/*.conf;
+}
+`
+	const panel = "www/server/panel/vhost/"
+	const wellKnown = panel + "nginx/well-known/api.example.com.conf"
+	const proxy = panel + "nginx/proxy/api.example.com/upstream.conf"
+	const key = panel + "cert/api.example.com.key"
+	const wellKnownBody = `location ^~ /.well-known/ { allow all; }`
+	const proxyBody = `location ^~ / { proxy_pass http://localhost:8080; }`
+	f := setup(t, nginxVhost, true)
+	f.write(f.path, source, 0600)
+	f.write(wellKnown, wellKnownBody, 0600)
+	f.write(proxy, proxyBody, 0600)
+	f.write(panel+"cert/api.example.com.pem", f.read("etc/old.crt"), 0644)
+	f.write(key, f.read("etc/old.key"), 0644)
+	for name, mode := range map[string]os.FileMode{f.path: 0600, key: 0644} {
+		if err := os.Chmod(filepath.Join(f.root, name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only a privileged Linux helper can traverse a directory without x.
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		dir := filepath.Join(f.root, panel, "nginx")
+		if err := os.Chmod(dir, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+	}
+	const bin = "/www/server/nginx/sbin/nginx"
+	f.write("proc/200/cmdline", "nginx: master process "+bin, 0600)
+	if err := os.Symlink(bin, filepath.Join(f.root, "proc/200/exe")); err != nil {
+		t.Fatal(err)
+	}
+	inv := discovery.Scan(f.root)
+	site := inv.Vhosts[f.params.LocalVhostID].Site
+	if site.RecoveryMode != "expired_tls" || site.ReloadStrategy != "nginx_signal" {
+		t.Fatal(site)
+	}
+	f.params.ConfigDigest = site.ConfigDigest
+	if result := f.call("import_baseline"); len(result.BaselineFingerprint) != 64 {
+		t.Fatal(result)
+	}
+	backup := "etc/ssl/spug/" + f.params.SiteID.String() + "/releases/backup/privkey.pem"
+	if st, err := os.Stat(filepath.Join(f.root, backup)); err != nil || st.Mode().Perm() != 0600 || f.read(backup) != f.read(key) {
+		t.Fatal("invalid backup key", st, err)
+	}
+	f.call("ensure_http01_route")
+	routed := f.read(f.path)
+	if strings.Count(routed, "include /"+f.managed+"http01.conf;") != 1 ||
+		!strings.Contains(routed, `if ($server_port !~ 443){ rewrite ^(/(?![.]well-known/acme-challenge/).*)$ https://$host$1 permanent; }`) {
+		t.Fatal(routed)
+	}
+	route := f.read(f.managed + "http01.conf")
+	for _, want := range []string{"root /var/lib/spug-http01/" + f.params.BindingID.String() + ";", "disable_symlinks on;", "default_type text/plain;", "try_files $uri =404;"} {
+		if !strings.Contains(route, want) {
+			t.Fatal(route)
+		}
+	}
+	// Upgrade an existing managed include even when the panel restored its redirect.
+	f.write(f.path, strings.Replace(routed, "^(/(?![.]well-known/acme-challenge/).*)$", "^(/.*)$", 1), 0600)
+	f.write(f.managed+"http01.conf", strings.Replace(route, "spug-http01", "old-challenges", 1), 0600)
+	f.call("ensure_http01_route")
+	if f.read(f.path) != routed || f.read(f.managed+"http01.conf") != route {
+		t.Fatal("existing challenge route not upgraded in place")
+	}
+	f.publish()
+	f.call("apply_tls_snippet")
+	got := f.read(f.path)
+	if strings.Count(got, "include /"+f.managed+"tls.conf;") != 1 || strings.Contains(got, "ssl_certificate") ||
+		!strings.Contains(got, "include /"+wellKnown+";") || !strings.Contains(got, "include /"+panel+"nginx/proxy/api.example.com/*.conf;") ||
+		f.read(wellKnown) != wellKnownBody || f.read(proxy) != proxyBody {
+		t.Fatal(got)
+	}
+	if st, err := os.Stat(filepath.Join(f.root, f.path)); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatal("vhost permissions changed", st, err)
+	}
+	calls, signals := len(f.calls), 0
+	f.signalMaster = func(i discovery.Instance, sig syscall.Signal) (bool, error) {
+		if i.MasterPID != 200 || sig != syscall.SIGHUP {
+			t.Fatal("expected SIGHUP for Baota master", i.MasterPID, sig)
+		}
+		signals++
+		return true, nil
+	}
+	f.call("reload_instance")
+	if signals != 1 || len(f.calls) != calls {
+		t.Fatal("expected a single signal without a reload command", signals, f.calls)
+	}
+}
+
 func TestRouteDriftAndRollback(t *testing.T) {
 	for _, vhost := range []string{nginxVhost, apacheVhost} {
 		f := setup(t, vhost, false)
 		f.call("import_baseline")
 		f.call("ensure_http01_route")
 		route := f.read(f.managed + "http01.conf")
-		if !strings.Contains(route, "/var/lib/spug-agent/http01/"+f.params.BindingID.String()) {
+		if !strings.Contains(route, "/var/lib/spug-http01/"+f.params.BindingID.String()) {
 			t.Fatal(route)
 		}
 		if f.params.TargetType == "nginx" {
 			if !strings.Contains(route, "location ^~ /.well-known/acme-challenge/") || !strings.Contains(f.read(f.path), `if ($uri !~ "^/[.]well-known/acme-challenge/")`) {
 				t.Fatal(route, f.read(f.path))
 			}
-		} else if !strings.Contains(route, "RewriteEngine Off") || !strings.Contains(route, "Alias /.well-known/acme-challenge/") {
+		} else if !strings.Contains(route, "RewriteEngine Off") || !strings.Contains(route, "Alias /.well-known/acme-challenge/") || !strings.Contains(route, `<Directory "/var/lib/spug-http01/`) {
 			t.Fatal(route)
 		}
 		f.publish()
@@ -462,6 +562,7 @@ func TestHTTPOnlyAndConfigFailure(t *testing.T) {
 func TestTrustAndReloadStrategy(t *testing.T) {
 	f := setup(t, nginxVhost, false)
 	i := discovery.Instance{Unit: "nginx", Type: "nginx", MainPID: 41, MasterPID: 41, Config: filepath.Join(f.root, f.path)}
+	f.signalMaster = signalNginxMaster
 	if err := f.action(i, true, &Result{}); err != nil || !slices.Equal(f.calls, []string{f.root + "/usr/bin/systemctl reload nginx.service"}) {
 		t.Fatal(err, f.calls)
 	}

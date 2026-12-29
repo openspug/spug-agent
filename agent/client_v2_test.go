@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -236,8 +237,24 @@ func TestV2SignedTasks(t *testing.T) {
 	}
 }
 
+func TestChallengeRoots(t *testing.T) {
+	for _, state := range []string{defaultStateDir, defaultStateDir + "/./"} {
+		root, parts := challengeRoot(state)
+		if root != "/var/lib/spug-http01" || len(parts) != 0 || challengeBase(state) != root {
+			t.Fatalf("unexpected production challenge root %q %v", root, parts)
+		}
+	}
+	state := t.TempDir()
+	root, parts := challengeRoot(state)
+	if root != state || !slices.Equal(parts, []string{"http01"}) || challengeBase(state) != filepath.Join(state, "http01") {
+		t.Fatalf("unexpected custom challenge root %q %v", root, parts)
+	}
+}
+
 func TestChallengeLifecycle(t *testing.T) {
 	dir, id := t.TempDir(), uuid.New()
+	oldMask := syscall.Umask(0027)
+	defer syscall.Umask(oldMask)
 	for _, bad := range []string{"../x", "/temp", "x\x00y", ".", "x.y", "", "a+b", "ab="} {
 		if writeChallenge(dir, id, bad, bad+".thumb") == nil || removeChallenge(dir, id, bad) == nil {
 			t.Fatal(bad)
@@ -249,8 +266,13 @@ func TestChallengeLifecycle(t *testing.T) {
 	}
 	must(t, <-results)
 	must(t, <-results)
-	parent := filepath.Join(dir, "http01", id.String(), ".well-known", "acme-challenge")
-	for path, want := range map[string]os.FileMode{parent: 0755, filepath.Join(parent, "two"): 0644} {
+	base := filepath.Join(dir, "http01")
+	binding := filepath.Join(base, id.String())
+	wellKnown := filepath.Join(binding, ".well-known")
+	parent := filepath.Join(wellKnown, "acme-challenge")
+	for path, want := range map[string]os.FileMode{
+		base: 0755, binding: 0755, wellKnown: 0755, parent: 0755, filepath.Join(parent, "two"): 0644,
+	} {
 		info, err := os.Stat(path)
 		must(t, err)
 		if info.Mode().Perm() != want {
@@ -267,6 +289,11 @@ func TestChallengeLifecycle(t *testing.T) {
 		t.Fatal("TTL")
 	}
 	outside := t.TempDir()
+	link := filepath.Join(outside, "linked-state")
+	must(t, os.Symlink(dir, link))
+	if writeChallenge(link, id, "one", "one.thumb") == nil {
+		t.Fatal("followed challenge root symlink")
+	}
 	must(t, os.Symlink(outside, filepath.Join(parent, "one")))
 	if writeChallenge(dir, id, "one", "one.thumb") == nil || removeChallenge(dir, id, "one") == nil {
 		t.Fatal("followed link")

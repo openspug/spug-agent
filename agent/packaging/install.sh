@@ -122,14 +122,14 @@ fi
 install -d -m 0755 -o root -g root /etc/spug
 [ -d /usr/local/bin ] || install -d -m 0755 -o root -g root /usr/local/bin
 install -d -m 0700 -o root -g root /etc/spug/managed
-# Allow Web workers to traverse to public challenges only. The sticky bit
-# protects the root-owned snapshots directory from the service account.
-install -d -m 1771 -o root -g spug-agent /var/lib/spug-agent
-for path in /var/lib/spug-agent/http01 /var/lib/spug-agent/snapshots /var/lib/spug-agent/identity.json /var/lib/spug-agent/agent.key /etc/ssl/spug /etc/spug/agent.yaml; do
+for path in /var /var/lib /var/lib/spug-agent /var/lib/spug-http01 /var/lib/spug-agent/snapshots /var/lib/spug-agent/identity.json /var/lib/spug-agent/agent.key /etc/ssl/spug /etc/spug/agent.yaml; do
     [ ! -L "$path" ] || fail "refusing symlink at $path"
 done
-install -d -m 0755 -o spug-agent -g spug-agent /var/lib/spug-agent/http01 /etc/ssl/spug
+# The agent writes its credentials and receipts here. Only challenges are public.
+install -d -m 0750 -o spug-agent -g spug-agent /var/lib/spug-agent
 install -d -m 0700 -o root -g root /var/lib/spug-agent/snapshots
+install -d -m 0755 -o spug-agent -g spug-agent /var/lib/spug-http01
+install -d -m 0755 -o spug-agent -g spug-agent /etc/ssl/spug
 for program in spug-agent spug-agent-helper; do
     install -m 0755 -o root -g root "$tmp/$program-linux-$ARCH" "/usr/local/bin/$program"
 done
@@ -185,7 +185,7 @@ ExecStart=/usr/local/bin/spug-agent-helper
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 IPAddressDeny=any
 IPAddressAllow=127.0.0.0/8 ::1/128
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_KILL CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -229,7 +229,8 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 UMask=0027
-ReadWritePaths=/var/lib/spug-agent /etc/ssl/spug
+ReadWritePaths=/var/lib/spug-agent /var/lib/spug-http01 /etc/ssl/spug
+ReadOnlyPaths=/var/lib/spug-agent/snapshots
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
