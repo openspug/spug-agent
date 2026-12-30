@@ -97,7 +97,11 @@ func redirect(d discovery.Directive) bool {
 }
 
 // This Baota server-level rewrite runs before nginx selects the challenge location.
-var baotaRedirect = regexp.MustCompile(`^if\s*\(\$server_port\s+!~\s+443\)\s*\{\s*rewrite\s+\^\(/\.\*\)\$\s+https://\$host\$1\s+permanent\s*;\s*\}$`)
+const baotaCondition = `if\s*\(\s*\$(?:server_port\s*(?:!~|!=)\s*443|scheme\s*=\s*http|isRedcert(?:\s*=\s*1)?)\s*\)\s*\{\s*`
+const excludeChallenge = "^(/(?![.]well-known/acme-challenge/).*)$"
+
+var baotaRedirect = regexp.MustCompile(`^(?:` + baotaCondition + `)?rewrite\s+(\^\(/?\.\*\)\$)\s+https://\$(?:host|server_name)(?:\$1|\$request_uri\??)\s+(?:permanent|redirect)\s*;\s*\}?$`)
+var baotaReturn = regexp.MustCompile(`^` + baotaCondition + `(return\s+(301|302)\s+(https://\$(?:host|server_name)\$request_uri)\s*;)\s*\}$`)
 
 func routeEdits(v discovery.Vhost, raw []byte, include string) ([]edit, error) {
 	if !slices.Contains(v.Site.Listeners, 80) {
@@ -106,10 +110,22 @@ func routeEdits(v discovery.Vhost, raw []byte, include string) ([]edit, error) {
 	var edits []edit
 	hasLocation := slices.ContainsFunc(v.Directives, func(d discovery.Directive) bool { return d.Name == "location" })
 	for _, d := range v.Directives {
-		if d.Name == "if" && d.Path == v.Path && d.Start >= v.Open && d.End <= v.Close && baotaRedirect.Match(raw[d.Start:d.End]) {
-			line := strings.Replace(string(raw[d.Start:d.End]), "^(/.*)$", "^(/(?![.]well-known/acme-challenge/).*)$", 1)
-			edits = append(edits, edit{d.Start, d.End, line})
-			continue
+		if (d.Name == "if" || d.Name == "rewrite") && d.Path == v.Path && d.Start >= v.Open && d.End <= v.Close {
+			line := string(raw[d.Start:d.End])
+			if match := baotaRedirect.FindStringSubmatch(line); match != nil {
+				edits = append(edits, edit{d.Start, d.End, strings.Replace(line, match[1], excludeChallenge, 1)})
+				continue
+			}
+			if match := baotaReturn.FindStringSubmatch(line); match != nil {
+				flag := "permanent"
+				if match[2] == "302" {
+					flag = "redirect"
+				}
+				// $request_uri already includes the query. Suppress nginx's automatic append.
+				rewrite := "rewrite " + excludeChallenge + " " + match[3] + "? " + flag + ";"
+				edits = append(edits, edit{d.Start, d.End, strings.Replace(line, match[1], rewrite, 1)})
+				continue
+			}
 		}
 		if !redirect(d) {
 			continue
@@ -187,6 +203,7 @@ func (b *binding) clone(v discovery.Vhost, raw []byte, apache bool) (string, err
 			listeners++
 			edits = append(edits, edit{d.Start, d.End, "listen " + strings.TrimSuffix(addr, "80") + "443 ssl;"})
 		case d.Name == "sslengine" || redirect(d) || line == http ||
+			baotaRedirect.MatchString(strings.Replace(line, excludeChallenge, "^(/.*)$", 1)) || baotaReturn.MatchString(line) ||
 			strings.HasPrefix(line, `if ($uri !~ "^/[.]well-known/acme-challenge/") { return `) ||
 			strings.HasPrefix(line, "location / { return 301 https://") || strings.HasPrefix(line, "location / { return 302 https://"):
 			edits = append(edits, edit{d.Start, d.End, ""})
@@ -207,11 +224,33 @@ func (b *binding) render(before snapshot, v discovery.Vhost, all map[string]disc
 	raw := before.Original
 	if http {
 		next.HTTP = b.httpSnippet(apache)
-		changes, err := routeEdits(v, raw, b.include("http01", apache))
+		route, source := v, raw
+		if b.HTTPID != "" {
+			if v.HTTPPeer == nil || v.HTTPPeer.Site.LocalVhostID != b.HTTPID {
+				return snapshot{}, stale
+			}
+			route = *v.HTTPPeer
+			if b.HTTPPath != "" {
+				if route.Path != b.HTTPPath || sha256.Sum256(before.Peer) != route.FileDigest {
+					return snapshot{}, stale
+				}
+				source = before.Peer
+			} else if route.Path != b.Path {
+				return snapshot{}, stale
+			}
+		}
+		changes, err := routeEdits(route, source, b.include("http01", apache))
 		if err != nil {
 			return snapshot{}, err
 		}
-		edits = append(edits, changes...)
+		if b.HTTPPath != "" {
+			next.Peer, err = applyEdits(source, 0, len(source), changes)
+			if err != nil {
+				return snapshot{}, err
+			}
+		} else {
+			edits = append(edits, changes...)
+		}
 	}
 	if tls {
 		next.TLS = b.tlsSnippet(apache)
@@ -260,7 +299,7 @@ func (b *binding) update(method string, repair bool, v discovery.Vhost, i discov
 	http := b.HTTP || method == "ensure_http01_route"
 	tls := b.TLS || method == "apply_tls_snippet"
 	after, err := b.render(before, v, all, http, tls)
-	changed := !bytes.Equal(before.Original, after.Original) || !bytes.Equal(before.HTTP, after.HTTP) || !bytes.Equal(before.TLS, after.TLS)
+	changed := !bytes.Equal(before.Peer, after.Peer) || !bytes.Equal(before.Original, after.Original) || !bytes.Equal(before.HTTP, after.HTTP) || !bytes.Equal(before.TLS, after.TLS)
 	if drift {
 		if err == nil && !changed {
 			out.Status = "ok"
@@ -293,6 +332,13 @@ func (b *binding) update(method string, repair bool, v discovery.Vhost, i discov
 	current, err := readRegular(b.Path, 4<<20)
 	if err != nil || sha256.Sum256(current) != v.FileDigest {
 		return out, stale
+	}
+	if b.HTTPPath != "" {
+		current, e := readRegular(b.HTTPPath, 4<<20)
+		if e != nil || !bytes.Equal(current, before.Peer) {
+			return out, stale
+		}
+		before.PeerDigest = sha256.Sum256(after.Peer)
 	}
 	before.AppliedDigest = sha256.Sum256(after.Original)
 	if out.SnapshotID, err = b.snapshot(before); err != nil {

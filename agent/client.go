@@ -192,8 +192,11 @@ func (a client) request(ctx context.Context, verb, method string, in, out any) e
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return apiStatus(resp.StatusCode)
 	}
-	if poll, ok := out.(*pollResult); ok {
+	switch poll := out.(type) {
+	case *pollResult:
 		poll.certificateID, _ = uuid.Parse(resp.Header.Get("X-Certificate-ID"))
+	case *pollV2Result:
+		poll.rescanRequested = resp.Header.Get("X-Rescan-Requested") == "true"
 	}
 	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
 	dec.DisallowUnknownFields()
@@ -284,7 +287,11 @@ func (a *client) enroll(ctx context.Context, dir, name, secret string, caps []st
 	if a.AgentID == uuid.Nil || (a.AgentMode != "readonly" && (a.AgentMode != "managed" || requested != "managed")) {
 		return errors.New("invalid enrollment")
 	}
-	return saveJSON(path, a.identity)
+	local := a.identity
+	if requested != "" {
+		local.AgentMode = requested
+	}
+	return saveJSON(path, local)
 }
 
 func (a client) heartbeat(ctx context.Context, caps []string) (c.HeartbeatResponse, error) {
@@ -531,13 +538,23 @@ func (a *client) run(ctx context.Context, dir, path string, once bool) error {
 	if err != nil || len(a.key) != ed25519.PrivateKeySize || a.AgentID == uuid.Nil {
 		return errors.New("invalid agent identity")
 	}
+	cfg, err := readConfig(path)
+	if err != nil {
+		return err
+	}
+	if a.AgentMode != cfg.Mode {
+		a.AgentMode = cfg.Mode
+		if err = saveJSON(filepath.Join(dir, "identity.json"), a.identity); err != nil {
+			return err
+		}
+	}
 	consecutive := 0
 	for {
 		err = a.cycle(ctx, dir, path, once)
 		if once {
 			return err
 		}
-		delay := cycleDelay(a.readonly, err, consecutive)
+		delay := cycleDelay(a.readonly && !a.v2, err, consecutive)
 		if _, limited := err.(throttled); limited {
 			consecutive++
 		} else {

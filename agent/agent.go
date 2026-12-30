@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -154,7 +155,9 @@ func Run(ctx context.Context, args []string) error {
 			return errors.New("enrolled readonly, align the local agent_mode with the enrollment token")
 		}
 		if cfg.Discover {
-			return a.initialDiscovery(ctx, cfg)
+			if err := a.initialDiscovery(ctx, cfg); err != nil {
+				fmt.Fprintln(os.Stderr, "Initial discovery failed. The agent service will retry.")
+			}
 		}
 		return nil
 	}

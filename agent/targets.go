@@ -53,8 +53,9 @@ func configFailure(stderr []byte, err error) error {
 
 type systemRunner struct{}
 type localVerifier struct {
-	addr            string
-	allowExpiredPin *[32]byte
+	addr              string
+	interval, timeout time.Duration
+	allowExpiredPin   *[32]byte
 }
 
 var commands = map[string][2][]string{
@@ -187,7 +188,31 @@ func (systemRunner) Run(ctx context.Context, name string, args ...string) error 
 }
 
 func (v localVerifier) Verify(ctx context.Context, domain, protocol string, port int, pin [32]byte) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// Reload only signals the master. Old workers may still accept connections.
+	interval, timeout := v.interval, v.timeout
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		err := v.verifyOnce(ctx, domain, protocol, port, pin)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(interval):
+		}
+	}
+}
+
+func (v localVerifier) verifyOnce(ctx context.Context, domain, protocol string, port int, pin [32]byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	addresses := []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), net.JoinHostPort("::1", strconv.Itoa(port))}
 	if v.addr != "" {

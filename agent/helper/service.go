@@ -97,7 +97,7 @@ func admin(path, base string, uid int) bool {
 }
 
 func (s *service) trusted(path string) bool {
-	return admin(path, s.root, os.Geteuid())
+	return admin(path, s.root, os.Geteuid()) || discovery.TrustedPanelPath(path, s.root, os.Geteuid())
 }
 
 func readRegular(path string, max int64) ([]byte, error) {
@@ -161,12 +161,23 @@ func (s *service) dispatch(method string, p Params) (Result, error) {
 		if p.Repair && cfg.Mode != "managed" {
 			return out, denied
 		}
-	case "import_baseline", "ensure_http01_route", "apply_tls_snippet", "reload_instance", "restore_snapshot":
+	case "init_site_dir", "import_baseline", "ensure_http01_route", "apply_tls_snippet", "reload_instance", "restore_snapshot":
 		if cfg.Mode != "managed" {
 			return out, denied
 		}
 	default:
 		return out, failure("UNKNOWN_METHOD")
+	}
+	if method == "init_site_dir" {
+		domain, err := c.NormalizeDomain(p.Domain)
+		if err != nil || domain != p.Domain || p.BindingID == uuid.Nil || p.SiteID == uuid.Nil || p.AuthorizationRevision <= 0 ||
+			p != (Params{Domain: domain, BindingID: p.BindingID, SiteID: p.SiteID, AuthorizationRevision: p.AuthorizationRevision}) {
+			return out, invalid
+		}
+		return out, s.initSiteDir(domain)
+	}
+	if p.Domain != "" {
+		return out, invalid
 	}
 	for _, id := range []string{p.LocalVhostID, p.InstanceID, p.ConfigDigest, p.SnapshotID, p.TargetType, p.Hook, p.RecoveryMode} {
 		if id != "" && !localID.MatchString(id) {
@@ -232,7 +243,7 @@ func (s *service) dispatch(method string, p Params) (Result, error) {
 		}
 		out.ConfigDigest, out.RecoveryMode = v.Site.ConfigDigest, v.Site.RecoveryMode
 		if len(v.CertFiles) > 0 {
-			pair, err := s.readPair(v.CertFiles, v.KeyFiles)
+			pair, err := s.readPair(v.CertFiles, v.KeyFiles, v.Site.Domain)
 			defer clear(pair.key)
 			if err != nil {
 				out.RecoveryMode = "unrecoverable"

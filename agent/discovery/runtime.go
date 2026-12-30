@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -28,7 +29,69 @@ var defaults = map[string]string{
 // directive or symlink. A trusted path must also identify a known program.
 var program = regexp.MustCompile(`^/(?:usr/(?:local/)?(?:s?bin)/(?:nginx|openresty|apachectl|apache2ctl|apache2|httpd|caddy|postconf|doveconf|haproxy|systemctl)|(?:(?:www/server/(?:openresty/)?nginx|usr/local/openresty/nginx|usr/local/nginx|opt/nginx)/)?sbin/nginx|www/server/apache/bin/(?:apachectl|httpd)|bin/systemctl)$`)
 
+func panelRoot(path, root string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return ""
+	}
+	for _, prefix := range []string{"www/server/panel/vhost", "opt/1panel"} {
+		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
+			return filepath.Join(root, prefix)
+		}
+	}
+	return ""
+}
+
+// A web worker such as www must never control a root-reloaded configuration.
+func panelAdmin(name string) bool {
+	return name == "btpanel" || name == "1panel"
+}
+
+// TrustedPanelPath is limited to panel configuration trees. Only directories
+// may be group-writable, and only by the administrator or a panel group.
+func TrustedPanelPath(path, root string, admin int) bool {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	panel := panelRoot(path, root)
+	if panel == "" {
+		return false
+	}
+	for {
+		fi, e := os.Lstat(path)
+		if e != nil || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm()&0002 != 0 {
+			return false
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		inside := path == panel || strings.HasPrefix(path, panel+"/")
+		if int(st.Uid) != admin {
+			u, e := user.LookupId(strconv.Itoa(int(st.Uid)))
+			if !inside || e != nil || !panelAdmin(u.Username) {
+				return false
+			}
+		}
+		if fi.Mode().Perm()&0020 != 0 {
+			if !fi.IsDir() || path == root {
+				return false
+			}
+			if st.Gid != 0 && !(root != "/" && int(st.Gid) == os.Getegid()) {
+				g, e := user.LookupGroupId(strconv.Itoa(int(st.Gid)))
+				if !inside || e != nil || !panelAdmin(g.Name) {
+					return false
+				}
+			}
+		}
+		if path == root {
+			return true
+		}
+		path = filepath.Dir(path)
+	}
+}
+
 func (s *scanner) trusted(path string) bool {
+	if TrustedPanelPath(path, "/", 0) {
+		return true
+	}
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return false
 	}
@@ -389,7 +452,7 @@ func (s *scanner) identify(i *Instance) {
 		if install(i.Config) == "bt_panel" {
 			i.Binary = s.binary("/www/server/apache/bin/apachectl", i.Binary, "/www/server/apache/bin/httpd")
 		} else {
-			i.Binary = s.binary("/usr/sbin/apachectl", "/usr/sbin/apache2ctl", i.Binary, "/usr/sbin/httpd")
+			i.Binary = s.binary("/usr/sbin/apachectl", "/usr/sbin/apache2ctl", "/usr/sbin/apache2", i.Binary, "/usr/sbin/httpd")
 		}
 	case "caddy":
 		i.ReloadStrategy = "caddy_reload"
@@ -427,7 +490,7 @@ func (s *scanner) instance(i Instance) {
 	// Panel templates alone are not installed services. A 1Panel container
 	// can expose live vhosts through a bind mount without a host binary.
 	missing := s.root == "/" && !running && i.Binary == ""
-	if missing && svc.InstallKind != "1panel" {
+	if i.Type == "apache" && !running && i.Binary == "" || missing && svc.InstallKind != "1panel" {
 		return
 	}
 	before := len(s.Report.Sites)

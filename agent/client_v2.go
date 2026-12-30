@@ -109,27 +109,9 @@ func (a *client) heartbeatV2(ctx context.Context, cfg config) (bool, error) {
 // transport failure must never result in a less restrictive protocol.
 func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 	scanDue := once || !time.Now().Before(a.nextDiscovery)
-	refreshed := false
-	var report c.DiscoveryV2Request
-	fallback := func() {
-		report = scanSites(a.scanRoot, cfg).Report
-		a.fallbackServices = report.Services
-	}
-	refresh := func() {
-		a.inspect(ctx)
-		if a.inventory == nil && scanDue {
-			fallback()
-		}
-		refreshed = true
-	}
-	if once || !time.Now().Before(a.nextHeartbeat) || a.readonly && cfg.Mode == "managed" && a.lastHeartbeat.AgentMode == "managed" {
-		if cfg.Discover && (scanDue || !inventoryReady(a.inventory)) {
-			refresh()
-			// Clear the previous scan's warnings as soon as the host recovers.
-			scanDue = scanDue || inventoryReady(a.inventory)
-		} else if !cfg.Discover {
-			// An existing binding can still need HTTP-01 for renewal. Check
-			// helper availability without collecting an inventory.
+	heartbeatDue := once || !time.Now().Before(a.nextHeartbeat) || a.readonly && cfg.Mode == "managed" && a.lastHeartbeat.AgentMode == "managed"
+	if heartbeatDue {
+		if !cfg.Discover {
 			a.inventory = nil
 			a.fallbackServices = nil
 			if _, err := a.rpc(ctx, "inspect_instances", helper.Params{ProbeOnly: true}); err != nil {
@@ -148,16 +130,7 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 		if err != nil {
 			return err
 		}
-		if rescan && cfg.Discover && a.discoverEnabled {
-			// Publish the new capabilities before discovery clears the request.
-			// The flag is still set on this response, so do not recurse.
-			scanDue = true
-			refresh()
-			a.nextHeartbeat = time.Time{}
-			if _, err := a.heartbeatV2(ctx, cfg); err != nil {
-				return err
-			}
-		}
+		scanDue = scanDue || rescan
 	}
 	if !a.v2 {
 		return nil
@@ -167,22 +140,40 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 		a.nextDiscovery = time.Time{}
 		return nil
 	}
-	if scanDue {
-		if !refreshed {
-			refresh()
+	// Recheck failing probes quietly. Only publish a new run on recovery.
+	recovered := false
+	if !scanDue && heartbeatDue && !inventoryReady(a.inventory) {
+		a.inspect(ctx)
+		recovered = inventoryReady(a.inventory)
+	}
+	if scanDue || recovered {
+		a.nextDiscovery = time.Time{}
+		start := c.DiscoveryV2Request{ScanID: uuid.NewString(), BatchID: "start", Status: "running", StartedAt: new(time.Now().UTC()),
+			Services: []c.DiscoveredService{}, Sites: []c.DiscoveredSiteV2{}, Certificates: []c.DiscoveredCertificate{}, Diagnostics: []c.DiscoveryDiagnostic{}}
+		var ack c.ActionResponse
+		if err := a.post(ctx, "v2/discovery", start, &ack); err != nil {
+			return err
 		}
+		if !recovered {
+			a.inspect(ctx)
+		}
+		var report c.DiscoveryV2Request
 		if a.inventory != nil {
 			report = withHooks(a.inventory.Report, cfg)
 		} else {
-			if report.ScanID == "" {
-				fallback()
-			}
+			report = scanSites(a.scanRoot, cfg).Report
+			a.fallbackServices = report.Services
 			if report.Status == "completed" {
 				report.Status = "partial"
 			}
 			report.Diagnostics = append(report.Diagnostics, c.DiscoveryDiagnostic{Code: "HELPER_UNAVAILABLE", Count: 1})
 			report.SkippedCount++
 		}
+		if _, err := a.heartbeatV2(ctx, cfg); err != nil {
+			return err
+		}
+		a.readonly = cfg.Mode != "managed" || a.lastHeartbeat.AgentMode != "managed"
+		report.ScanID, report.StartedAt = start.ScanID, start.StartedAt
 		if err := a.sendDiscovery(ctx, report); err != nil {
 			a.nextDiscovery = time.Time{}
 			return err
@@ -227,7 +218,7 @@ func (a client) sendDiscovery(ctx context.Context, report c.DiscoveryV2Request) 
 			default:
 				return errors.New("discovery item too large")
 			}
-			if len(batches) >= 256 {
+			if len(batches) >= 255 {
 				return errors.New("discovery exceeds batch limit")
 			}
 			batches[i] = left
@@ -241,6 +232,11 @@ func (a client) sendDiscovery(ctx context.Context, report c.DiscoveryV2Request) 
 		i++
 	}
 	return nil
+}
+
+type pollV2Result struct {
+	c.PollV2Response
+	rescanRequested bool
 }
 
 func (a *client) cycle(ctx context.Context, dir, path string, once bool) error {
@@ -273,7 +269,7 @@ func (a *client) cycle(ctx context.Context, dir, path string, once bool) error {
 	if err = a.replayV2(ctx, receipts); err != nil {
 		return err
 	}
-	var poll c.PollV2Response
+	var poll pollV2Result
 	if err = a.post(ctx, "v2/tasks/poll", struct{}{}, &poll); err != nil {
 		return err
 	}
@@ -286,6 +282,15 @@ func (a *client) cycle(ctx context.Context, dir, path string, once bool) error {
 			if first == nil {
 				first = err
 			}
+		}
+	}
+	if poll.rescanRequested && cfg.Discover {
+		if !a.discoverEnabled {
+			a.nextHeartbeat = time.Time{}
+		}
+		a.nextDiscovery = time.Time{}
+		if first == nil {
+			return a.syncV2(ctx, cfg, false)
 		}
 	}
 	return first
@@ -311,7 +316,7 @@ func (a *client) executeV2(ctx context.Context, cfg config, dir, path string, t 
 		return invalidConfig
 	}
 	write := !a.readonly && cfg.Mode == "managed" && a.lastHeartbeat.AgentMode == "managed"
-	if !write && t.Type != "check_drift" {
+	if !write && t.Type != "check_drift" && t.Type != "prepare_csr" {
 		return errors.New("READONLY_MODE_DENIED")
 	}
 	verify := func() error {
@@ -332,13 +337,23 @@ func (a *client) executeV2(ctx context.Context, cfg config, dir, path string, t 
 	p := helper.Params{BindingID: t.BindingID, LocalVhostID: t.LocalVhostID}
 	switch t.Type {
 	case "prepare_binding":
-		r.ErrorCode = "BASELINE_RECOVERY_REQUIRED"
+		r.ErrorCode = "AGENT_PREPARATION_FAILED"
 		if err := a.prepareBinding(ctx, cfg, t, &r); err == nil {
 			r.Status, r.ErrorCode = "prepared", ""
+		} else if errors.Is(err, mismatch) {
+			r.ErrorCode = "BASELINE_MISMATCH"
+		} else if errors.Is(err, invalidConfig) {
+			r.ErrorCode = "UNSAFE_LOCAL_CONFIGURATION"
+		} else if code := err.Error(); code != "" && len(code) <= 64 && strings.Trim(code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == "" {
+			r.ErrorCode = code
 		}
 	case "prepare_csr":
+		if !write {
+			r.ErrorCode = "READONLY_MODE_DENIED"
+			break
+		}
 		r.ErrorCode = "CSR_PREPARATION_FAILED"
-		if req, err := a.prepareTaskCSR(cfg, t); err == nil {
+		if req, err := a.prepareTaskCSR(ctx, cfg, t); err == nil {
 			if err = verify(); err != nil {
 				return err
 			}
@@ -347,6 +362,8 @@ func (a *client) executeV2(ctx context.Context, cfg config, dir, path string, t 
 			if err != apiStatus(400) {
 				return err
 			}
+		} else if err.Error() == "READONLY_MODE_DENIED" || err.Error() == "LOCAL_BINDING_REQUIRED" {
+			r.ErrorCode = err.Error()
 		}
 	case "http01_present":
 		r.ErrorCode = "INVALID_CHALLENGE"

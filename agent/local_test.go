@@ -34,7 +34,7 @@ func TestProtocols(t *testing.T) {
 				defer listener.Close()
 				accept = listener.Accept
 				verify = func() error {
-					return (localVerifier{}).Verify(ctx, host, kind, listener.Addr().(*net.TCPAddr).Port, pin)
+					return (localVerifier{timeout: 200 * time.Millisecond}).Verify(ctx, host, kind, listener.Addr().(*net.TCPAddr).Port, pin)
 				}
 			} else {
 				t.Log("local listener unavailable, exercising protocol over net.Pipe", err)
@@ -134,6 +134,9 @@ func TestDiscover(t *testing.T) {
 	} {
 		must(t, save(filepath.Join(f.Dir, name), []byte(body)))
 	}
+	bin := filepath.Join(f.Dir, "usr/sbin/apache2")
+	must(t, os.MkdirAll(filepath.Dir(bin), 0755))
+	must(t, os.WriteFile(bin, nil, 0755))
 	d := discover(f.Dir)
 	if len(d.Sites) != 5 || len(d.Conflicts) != 2 {
 		t.Fatalf("%+v", d)
@@ -184,5 +187,47 @@ func TestManagedConfig(t *testing.T) {
 		if _, err := readConfig(path); err == nil {
 			t.Fatal("accepted invalid binding", bad)
 		}
+	}
+}
+
+func TestAsyncReloadAndRollback(t *testing.T) {
+	f := issue(t, "ECDSA_P256")
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	serve := func(paths ...string) {
+		pairs := make([]tls.Certificate, len(paths))
+		for i, path := range paths {
+			pair, e := tls.LoadX509KeyPair(filepath.Join(f.Dir, path, "fullchain.pem"), filepath.Join(f.Dir, path, "privkey.pem"))
+			must(t, e)
+			pairs[i] = pair
+		}
+		go func() {
+			for _, pair := range pairs {
+				conn, e := listener.Accept()
+				if e != nil {
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				_ = tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{pair}}).Handshake()
+				conn.Close()
+			}
+		}()
+	}
+	v := localVerifier{interval: time.Millisecond, timeout: time.Second}
+	serve("releases/old", "pending")
+	must(t, v.Verify(t.Context(), host, "tls", port, f.newPin))
+	serve("pending", "releases/old")
+	must(t, v.Verify(t.Context(), host, "tls", port, f.oldPin))
+	serve("pending")
+	if servesTLS("another.example.com", fmt.Sprint(port)) {
+		t.Fatal("unrelated listener blocked greenfield")
+	}
+	serve("pending")
+	if !servesTLS(host, fmt.Sprint(port)) {
+		t.Fatal("missed matching certificate")
 	}
 }

@@ -48,6 +48,7 @@ type Instance struct {
 // Offsets are byte ranges [Start, End) in Path. [Open, Close) is the body.
 type Vhost struct {
 	Site                    c.DiscoveredSiteV2
+	HTTPPeer                *Vhost
 	Path                    string
 	Start, Open, Close, End int
 	FileDigest              [32]byte
@@ -121,6 +122,9 @@ func (s *scanner) resolve(path string) (string, error) {
 	}
 	if err != nil {
 		return "", err
+	}
+	if path != real && (panelRoot(path, s.root) != "" || panelRoot(real, s.root) != "") {
+		return "", fs.ErrPermission
 	}
 	rel, err := filepath.Rel(s.root, real)
 	if err != nil || !filepath.IsLocal(rel) {
@@ -359,6 +363,7 @@ func Scan(root string) Inventory {
 				s.fallback(path)
 			}
 		}
+		s.pairListeners()
 		for _, path := range certs {
 			s.certificate(path, "disk")
 		}

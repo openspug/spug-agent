@@ -125,6 +125,11 @@ func TestSignedReplay(t *testing.T) {
 	must(t, save(path, []byte("agent_mode: managed\n")))
 	mode = "readonly"
 	must(t, a.run(t.Context(), dir, path, true))
+	var stored identity
+	must(t, loadJSON(filepath.Join(dir, "identity.json"), &stored))
+	if stored.AgentMode != "managed" || !a.readonly {
+		t.Fatal("local mode must be synced without overriding remote readonly")
+	}
 	mode = "managed"
 	must(t, directory(filepath.Join(dir, "receipts")))
 	file := filepath.Join(dir, "receipts", lease.RunID.String()+".json")

@@ -866,7 +866,7 @@ func TestPartialCrashRecoveryAndUnrelatedSiteProtection(t *testing.T) {
 				AuthorizationRevision: f.params.AuthorizationRevision,
 			},
 		}
-		m, err := b.readPair(v.CertFiles, v.KeyFiles)
+		m, err := b.readPair(v.CertFiles, v.KeyFiles, v.Site.Domain)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -933,5 +933,125 @@ func TestBinSystemctlFallback(t *testing.T) {
 	}
 	if err := f.action(i, true, &Result{}); err != failure("UNTRUSTED_PROGRAM") {
 		t.Fatalf("expected UNTRUSTED_PROGRAM, got %v", err)
+	}
+}
+
+func TestManualSiteDirectory(t *testing.T) {
+	f := setup(t, nginxVhost, false)
+	p := Params{SiteID: uuid.New(), BindingID: uuid.New(), AuthorizationRevision: 1, Domain: "*.example.com"}
+	path := filepath.Join(f.root, "etc/ssl/spug/_wildcard.example.com")
+	f.mode("readonly")
+	if _, err := f.dispatch("init_site_dir", p); err != denied {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	f.mode("managed")
+	for range 2 {
+		out, err := f.dispatch("init_site_dir", p)
+		if err != nil || out.Status != "" {
+			t.Fatal(out, err)
+		}
+	}
+	if fi, err := os.Lstat(path); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0700 {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"../bad", "/etc/spug", "", "EXAMPLE.org", "*.example.com/test"} {
+		p.Domain = bad
+		if _, err := f.dispatch("init_site_dir", p); err != invalid {
+			t.Fatal(bad, err)
+		}
+	}
+	p.Domain = "link.example.com"
+	if err := os.Symlink(path, filepath.Join(filepath.Dir(path), p.Domain)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.dispatch("init_site_dir", p); err == nil {
+		t.Fatal("accepted symlink")
+	}
+}
+
+func TestReactivationAndPanelTrust(t *testing.T) {
+	f := setup(t, nginxVhost, true)
+	dir := filepath.Dir(filepath.Join(f.root, f.path))
+	if err := os.Chmod(dir, 0775); err != nil {
+		t.Fatal(err)
+	}
+	first := f.call("import_baseline")
+	f.params.BindingID = uuid.New()
+	f.params.AuthorizationRevision = 2
+	second := f.call("import_baseline")
+	if second.BaselineFingerprint != first.BaselineFingerprint || second.SnapshotID == first.SnapshotID {
+		t.Fatal(second)
+	}
+	if f.trusted(dir + "/../nginx") {
+		t.Fatal("traversal")
+	}
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if f.trusted(dir) {
+		t.Fatal("world writable panel")
+	}
+}
+
+func TestBaotaReturnPreservesQueryOnlyOnHTTP(t *testing.T) {
+	f := setup(t, `server { listen 80; server_name api.example.com; if ($scheme = http) { return 302 https://$host$request_uri; } }`, false)
+	f.call("import_baseline")
+	f.call("ensure_http01_route")
+	f.publish()
+	f.call("apply_tls_snippet")
+	got := f.read(f.path)
+	if !strings.Contains(got, "https://$host$request_uri? redirect;") || strings.Count(got, "$request_uri") != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestSplitRoutes(t *testing.T) {
+	const tlsBlock = "server { listen 443 ssl; server_name api.example.com; ssl_certificate /etc/old.crt; ssl_certificate_key /etc/old.key; }"
+	for _, redirect := range []string{
+		"if ($server_port != 443) { rewrite ^(.*)$ https://$host$1 permanent; }",
+		"if ($scheme = http) { rewrite ^(/.*)$ https://$host$1 permanent; }",
+		"if ($scheme = http) { return 301 https://$host$request_uri; }",
+		"if ($isRedcert = 1) { rewrite ^(.*)$ https://$host$1 permanent; }",
+		"rewrite ^(.*)$ https://$host$1 permanent;",
+	} {
+		t.Run(redirect, func(t *testing.T) {
+			httpBlock := "server { listen 80; server_name api.example.com; " + redirect + " }"
+			f := setup(t, tlsBlock, true)
+			hp := f.path
+			if strings.HasPrefix(redirect, "rewrite") {
+				hp = "www/server/panel/vhost/nginx/http.conf"
+				f.write(hp, httpBlock, 0644)
+			} else {
+				f.write(f.path, httpBlock+"\n"+tlsBlock, 0644)
+			}
+			report := discovery.Scan(f.root).Report
+			if len(report.Sites) != 1 || !*report.Sites[0].HTTP01Eligible || report.Sites[0].RecoveryMode != "expired_tls" {
+				t.Fatal(report)
+			}
+			f.params.ConfigDigest = report.Sites[0].ConfigDigest
+			f.params.LocalVhostID = report.Sites[0].LocalVhostID
+			f.call("import_baseline")
+			f.call("ensure_http01_route")
+			before := f.read(f.path)
+			if strings.Contains(redirect, "return 301") && !strings.Contains(f.read(hp), "https://$host$request_uri? permanent;") {
+				t.Fatal("rewrite would append the original query twice", f.read(hp))
+			}
+			if !strings.Contains(f.read(hp), "(?![.]well-known/acme-challenge/)") || !strings.Contains(f.read(hp), "http01.conf") {
+				t.Fatal(f.read(hp))
+			}
+			f.publish()
+			applied := f.call("apply_tls_snippet")
+			if strings.Count(f.read(f.path), "listen 443") != 1 || !strings.Contains(f.read(f.path), "tls.conf") {
+				t.Fatal(f.read(f.path))
+			}
+			f.params.SnapshotID = applied.SnapshotID
+			f.call("restore_snapshot")
+			if f.read(f.path) != before {
+				t.Fatal("failed to restore split vhost")
+			}
+		})
 	}
 }

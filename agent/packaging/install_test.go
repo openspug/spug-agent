@@ -181,6 +181,7 @@ agent() {
 		{"insert", "{}\n", "--mode managed --discover", managed, ""},
 		{"reenroll", managed, "--re-enroll --token-file private", managed, ""},
 		{"enroll-failed", managed, "--re-enroll --token-file private --name enroll-failed", managed, ""},
+		{"fresh-scan-failed", managed, "--token-file private --name discovery-failed", managed, ""},
 		{"discovery-failed", managed, "--re-enroll --token-file private --name discovery-failed", managed, ""},
 		{"no file", managed, "--re-enroll --token-file missing", "", "--token-file requires"},
 		{"no tty", managed, "--re-enroll --token-prompt", "", "use --token-file"},
@@ -190,6 +191,9 @@ agent() {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for path, contents := range map[string]string{"policy": tc.before, "identity.json": "id", "agent.key": "key", "private": "token"} {
+				if tc.name == "fresh-scan-failed" && (path == "agent.key" || path == "identity.json") {
+					continue
+				}
 				if err := os.WriteFile(filepath.Join(dir, path), []byte(contents), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -204,9 +208,9 @@ agent() {
 				}
 				return
 			}
-			if tc.name == "enroll-failed" || tc.name == "discovery-failed" {
+			if tc.name == "enroll-failed" || tc.name == "discovery-failed" || tc.name == "fresh-scan-failed" {
 				prefix := ""
-				if tc.name == "discovery-failed" {
+				if tc.name != "enroll-failed" {
 					prefix = "new"
 				}
 				if err == nil || !strings.Contains(log, "enable --now spug-agent\n") ||

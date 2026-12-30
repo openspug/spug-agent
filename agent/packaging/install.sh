@@ -340,13 +340,20 @@ elif [ "$prompt" = true ] || [ -n "$token_file" ]; then
             fi
         done
     fi
+    setup_status=0
     if [ "$prompt" = true ]; then
-        /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-prompt </dev/tty
+        /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-prompt </dev/tty || setup_status=$?
     else
-        /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-file "$token_file"
+        /usr/local/bin/spug-agent setup --api "$api" --name "$name" --token-file "$token_file" || setup_status=$?
+    fi
+    if [ "$setup_status" -ne 0 ]; then
+        # A completed registration can outlive a failed first discovery.
+        [ -s "$state/identity.json" ] && [ -s "$state/agent.key" ] || exit "$setup_status"
+        printf '%s\n' "Setup reported an error after registration. Check the agent logs." >&2
     fi
     trap cleanup EXIT
     systemctl enable --now spug-agent
+    [ "$setup_status" -eq 0 ] || exit "$setup_status"
 else
     cat <<'EOF'
 Installed spug-agent and spug-agent-helper. To enroll once, run

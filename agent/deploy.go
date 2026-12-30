@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,14 +103,14 @@ func greenfieldAt(dir string, allowGreenfield bool, name, port string) (string, 
 	return dest, true
 }
 
-// Even an expired, untrusted or mismatched live certificate needs a
+// Even an expired certificate for this hostname needs a
 // restorable baseline. Never send application data on this probe.
 func servesTLS(name, port string) bool {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		// An mTLS server may present a certificate and then reject our client.
 		live := false
 		cfg := &tls.Config{ServerName: name, InsecureSkipVerify: true, VerifyConnection: func(st tls.ConnectionState) error {
-			live = len(st.PeerCertificates) > 0
+			live = len(st.PeerCertificates) > 0 && st.PeerCertificates[0].VerifyHostname(name) == nil
 			return nil
 		}}
 		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", net.JoinHostPort(host, port), cfg)
@@ -217,7 +218,7 @@ func (t target) deploy(ctx context.Context, l c.DeploymentLease, roots *x509.Cer
 	}
 	greenfield := false
 	if err != nil {
-		if initOld, ok := greenfieldState(t.Dir, t.AllowGreenfield, t.hostname()); ok {
+		if initOld, ok := greenfieldAt(t.Dir, t.AllowGreenfield, t.hostname(), strconv.Itoa(t.Port)); ok {
 			greenfield = true
 			old = initOld
 			cert = nil

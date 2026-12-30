@@ -217,6 +217,9 @@ func (p *parser) record(v Vhost, domains []string, tls, dynamic bool) {
 			continue
 		}
 		sans = append(sans, cert.DNSNames...)
+		if len(s.Domains) > 0 && cert.VerifyHostname(s.Domains[0]) != nil {
+			continue
+		}
 		if best == nil || (now.Before(best.NotBefore) || !now.Before(best.NotAfter)) && !now.Before(cert.NotBefore) && now.Before(cert.NotAfter) {
 			best = cert
 			// The helper imports one baseline. Keep the selected certificate
@@ -236,12 +239,12 @@ func (p *parser) record(v Vhost, domains []string, tls, dynamic bool) {
 		s.Domains = names(sans)
 	}
 	if len(s.Domains) == 0 {
-		if len(v.CertFiles) == 0 || best != nil {
-			p.skip("NO_VALID_DOMAIN", v.Path)
-		}
 		return
 	}
 	s.Domain = s.Domains[0]
+	if best != nil && best.VerifyHostname(s.Domain) != nil {
+		best = nil
+	}
 	for _, name := range s.Domains {
 		if manager := p.conflicts[name]; s.Conflict == nil && manager != "" {
 			s.Conflict = &manager
@@ -253,6 +256,9 @@ func (p *parser) record(v Vhost, domains []string, tls, dynamic bool) {
 	s.TLSMode, s.CertificateStatus, s.RecoveryMode = "http", "none", "http_only"
 	if tls {
 		s.TLSMode, s.CertificateStatus, s.RecoveryMode = "https", "unavailable", "unrecoverable"
+		if best == nil && len(sans) > 0 {
+			s.CertificateStatus = "hostname_mismatch"
+		}
 		if best != nil {
 			s.NotAfter = &best.NotAfter
 			switch {
@@ -398,4 +404,44 @@ func (p *parser) other(path string, data []byte) {
 		}
 	}
 	flush()
+}
+
+// Pair only unambiguous siblings on the same instance. The public identity
+// stays with TLS and the approval digest covers both configuration blocks.
+func (s *scanner) pairListeners() {
+	type key struct{ instance, domain string }
+	groups := map[key][]Vhost{}
+	for _, v := range s.Vhosts {
+		if v.Site.TargetType != "nginx" && v.Site.TargetType != "apache" {
+			continue
+		}
+		k := key{v.Site.InstanceID, v.Site.Domain}
+		groups[k] = append(groups[k], v)
+	}
+	hidden := map[string]bool{}
+	for _, group := range groups {
+		if len(group) != 2 {
+			continue
+		}
+		h, t := group[0], group[1]
+		if h.Site.TLSMode == "https" {
+			h, t = t, h
+		}
+		if h.Site.TLSMode != "http" || h.Site.RecoveryMode != "http_only" || !slices.Contains(h.Site.Listeners, 80) ||
+			!slices.Contains(t.Site.Listeners, 443) || slices.Contains(t.Site.Listeners, 80) || !slices.Equal(h.Site.Domains, t.Site.Domains) {
+			continue
+		}
+		t.HTTPPeer = &h
+		t.Site.ConfigDigest = digest([]byte(t.Site.ConfigDigest + h.Site.ConfigDigest))
+		t.Site.Listeners = append([]int{80}, t.Site.Listeners...)
+		t.Site.HTTP01State, t.Site.HTTP01Eligible = h.Site.HTTP01State, h.Site.HTTP01Eligible
+		s.Vhosts[t.Site.LocalVhostID] = t
+		hidden[h.Site.LocalVhostID] = true
+	}
+	s.Report.Sites = slices.DeleteFunc(s.Report.Sites, func(site c.DiscoveredSiteV2) bool { return hidden[site.LocalVhostID] })
+	for i, site := range s.Report.Sites {
+		if v := s.Vhosts[site.LocalVhostID]; v.HTTPPeer != nil {
+			s.Report.Sites[i] = v.Site
+		}
+	}
 }

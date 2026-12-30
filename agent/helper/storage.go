@@ -27,7 +27,7 @@ type material struct {
 	expired             bool
 }
 
-func (s *service) readPair(certs, keys []string) (material, error) {
+func (s *service) readPair(certs, keys []string, domain string) (material, error) {
 	var result material
 	if len(certs) == 0 || len(keys) == 0 {
 		return result, unsafe
@@ -42,7 +42,7 @@ func (s *service) readPair(certs, keys []string) (material, error) {
 	}
 	defer clear(key)
 	pair, err := tls.X509KeyPair(chain, key)
-	if err != nil || pair.Leaf == nil || pair.Leaf.IsCA || time.Now().Before(pair.Leaf.NotBefore) {
+	if err != nil || pair.Leaf == nil || pair.Leaf.IsCA || pair.Leaf.VerifyHostname(domain) != nil || time.Now().Before(pair.Leaf.NotBefore) {
 		return result, failure("BASELINE_INVALID")
 	}
 	// Re-encode only the verified pair. Never copy extra text, concatenated
@@ -100,6 +100,7 @@ func replace(path string, raw []byte, mode os.FileMode) error {
 
 type state struct {
 	LocalVhostID, InstanceID, Domain, Path string
+	HTTPPath, HTTPID                       string
 	SiteID                                 uuid.UUID
 	AuthorizationRevision                  int64
 	Result
@@ -231,7 +232,7 @@ func (b *binding) prepare(v discovery.Vhost, p Params) (Result, error) {
 			}
 		}
 		var err error
-		m, err = b.readPair(v.CertFiles, v.KeyFiles)
+		m, err = b.readPair(v.CertFiles, v.KeyFiles, v.Site.Domain)
 		defer clear(m.key)
 		if err != nil || m.expired != (p.RecoveryMode == "expired_tls") {
 			return out, failure("BASELINE_INVALID")
@@ -250,9 +251,19 @@ func (b *binding) prepare(v discovery.Vhost, p Params) (Result, error) {
 		HTTP:                  hasInclude(v, b.include("http01", apache)),
 		TLS:                   hasInclude(v, b.include("tls", apache)),
 	}
+	if peer := v.HTTPPeer; peer != nil {
+		if !b.trusted(peer.Path) {
+			return out, unsafe
+		}
+		b.HTTPID = peer.Site.LocalVhostID
+		b.HTTP = hasInclude(*peer, b.include("http01", apache))
+		if peer.Path != v.Path {
+			b.HTTPPath = peer.Path
+		}
+	}
 	b.Result = Result{ConfigDigest: p.ConfigDigest, RecoveryMode: p.RecoveryMode, BaselineFingerprint: m.fingerprint, BaselineSerial: m.serial}
 	snap, err := b.capture()
-	if err != nil || sha256.Sum256(snap.Original) != v.FileDigest {
+	if err != nil || sha256.Sum256(snap.Original) != v.FileDigest || b.HTTPPath != "" && sha256.Sum256(snap.Peer) != v.HTTPPeer.FileDigest {
 		return out, stale
 	}
 	if !dirExists {
@@ -263,7 +274,7 @@ func (b *binding) prepare(v discovery.Vhost, p Params) (Result, error) {
 	if b.SnapshotID, err = b.snapshot(snap); err != nil {
 		return out, err
 	}
-	if err = b.publish(m, reuse); err != nil {
+	if err = b.publish(m, reuse || b.previousOwner()); err != nil {
 		return out, err
 	}
 	if err = b.save(); err != nil {
@@ -316,7 +327,7 @@ func (b *binding) publish(m material, reuse bool) error {
 		}
 		defer f.Close()
 		info, err := f.Stat()
-		if err != nil || !info.IsDir() {
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
 			return unsafe
 		}
 		uid := int(info.Sys().(*syscall.Stat_t).Uid)
@@ -419,7 +430,7 @@ func (b *binding) currentReady(domains []string) bool {
 	if err != nil || !fi.IsDir() {
 		return false
 	}
-	pair, err := b.readPair([]string{filepath.Join(path, "fullchain.pem")}, []string{filepath.Join(path, "privkey.pem")})
+	pair, err := b.readPair([]string{filepath.Join(path, "fullchain.pem")}, []string{filepath.Join(path, "privkey.pem")}, b.Domain)
 	defer clear(pair.key)
 	return err == nil && !pair.expired && slices.ContainsFunc(domains, func(name string) bool {
 		return pair.leaf.VerifyHostname(name) == nil || slices.Contains(pair.leaf.DNSNames, name)
@@ -429,13 +440,22 @@ func (b *binding) currentReady(domains []string) bool {
 // A snapshot contains configuration only, never backup keys. Its UUID is
 // generated locally and a fresh directory prevents accidental replacement.
 type snapshot struct {
-	Original, HTTP, TLS []byte
-	AppliedDigest       [32]byte
+	Original, HTTP, TLS, Peer []byte
+	PeerDigest                [32]byte
+	AppliedDigest             [32]byte
 }
 
 func (b *binding) capture() (snapshot, error) {
 	var snap snapshot
 	var err error
+	if b.HTTPPath != "" {
+		if !b.trusted(b.HTTPPath) {
+			return snap, unsafe
+		}
+		if snap.Peer, err = readRegular(b.HTTPPath, 4<<20); err != nil {
+			return snap, err
+		}
+	}
 	if snap.Original, err = readRegular(b.Path, 4<<20); err != nil {
 		return snap, err
 	}
@@ -477,6 +497,12 @@ func (b *binding) restore(i discovery.Instance, id string, reload bool, out *Res
 	}
 	// A deployment snapshot may share its file with other approved hosts.
 	// Never undo unrelated panel edits made after the transaction.
+	if snap.PeerDigest != ([32]byte{}) {
+		current, e := readRegular(b.HTTPPath, 4<<20)
+		if e != nil || sha256.Sum256(current) != snap.PeerDigest && sha256.Sum256(current) != sha256.Sum256(snap.Peer) {
+			return stale
+		}
+	}
 	if snap.AppliedDigest != ([32]byte{}) {
 		current, err := readRegular(b.Path, 4<<20)
 		if err != nil || sha256.Sum256(current) != snap.AppliedDigest && sha256.Sum256(current) != sha256.Sum256(snap.Original) {
@@ -515,6 +541,15 @@ func (b *binding) write(snap snapshot) error {
 			}
 		}
 	}
+	if b.HTTPPath != "" {
+		fi, e := os.Lstat(b.HTTPPath)
+		if e != nil || !fi.Mode().IsRegular() || !b.trusted(b.HTTPPath) || snap.Peer == nil {
+			return unsafe
+		}
+		if err = replace(b.HTTPPath, snap.Peer, fi.Mode()); err != nil {
+			return err
+		}
+	}
 	if err = replace(b.Path, snap.Original, info.Mode()); err != nil {
 		return err
 	}
@@ -526,4 +561,79 @@ func (b *binding) write(snap snapshot) error {
 		}
 	}
 	return nil
+}
+
+// Derive the single child from a normalized DNS name. Never accept a path
+// or change the owner of an existing directory.
+func (s *service) initSiteDir(domain string) error {
+	name, err := c.LocalSiteID(domain)
+	base := filepath.Join(s.root, "etc/ssl/spug")
+	if err != nil || filepath.Base(name) != name || !s.trusted(filepath.Dir(base)) {
+		return unsafe
+	}
+	st, err := os.Lstat(base)
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0022 != 0 {
+		return unsafe
+	}
+	if uid := int(st.Sys().(*syscall.Stat_t).Uid); uid != os.Geteuid() && uid != s.uid {
+		return unsafe
+	}
+	if err = s.managed(); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return unsafe
+	}
+	defer root.Close()
+	err = root.Mkdir(name, 0700)
+	created := err == nil
+	if !created && !errors.Is(err, os.ErrExist) {
+		return unsafe
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return unsafe
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Mode().Perm()&0022 != 0 {
+		return unsafe
+	}
+	owner := int(info.Sys().(*syscall.Stat_t).Uid)
+	if created && owner == os.Geteuid() {
+		if err = f.Chown(s.uid, s.gid); err != nil {
+			return err
+		}
+		return f.Sync()
+	}
+	if owner != s.uid {
+		return unsafe
+	}
+	return nil
+}
+
+// An agent-writable directory is not evidence of ownership. Require a
+// previous root-managed binding for the same site and domain.
+func (b *binding) previousOwner() bool {
+	base := filepath.Dir(b.dir)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == b.id {
+			continue
+		}
+		id, err := uuid.Parse(e.Name())
+		if err != nil || id.String() != e.Name() {
+			continue
+		}
+		prior := binding{service: b.service, dir: filepath.Join(base, e.Name())}
+		if prior.trusted(filepath.Join(prior.dir, "state.json")) && prior.load() == nil &&
+			prior.SiteID == b.SiteID && prior.Domain == b.Domain && prior.AuthorizationRevision <= b.AuthorizationRevision {
+			return true
+		}
+	}
+	return false
 }

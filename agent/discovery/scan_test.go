@@ -206,6 +206,7 @@ server { listen 80; server_name http.example.com; }
 
 func TestApacheOpenRestyPanelAndCaddy(t *testing.T) {
 	root := t.TempDir()
+	check(t, os.Chmod(put(t, root, "/usr/sbin/apache2", ""), 0755))
 	put(t, root, "/etc/apache2/apache2.conf", "IncludeOptional sites-enabled/*.conf\nIncludeOptional missing/*.conf")
 	put(t, root, "/etc/apache2/sites-enabled/main.conf", `<VirtualHost *:443>
 ServerName apache.example.com
@@ -505,5 +506,29 @@ func TestHTTPOnlyPanelDriftKeepsIdentity(t *testing.T) {
 	drift := find(t, Scan(root), "panel.example.com")
 	if before.LocalVhostID != after.LocalVhostID || before.LocalVhostID != drift.LocalVhostID || before.ConfigDigest == after.ConfigDigest || after.RecoveryMode != "http_only" || drift.RecoveryMode != "http_only" {
 		t.Fatal(before, after, drift)
+	}
+}
+
+func TestPanelAdminExcludesWebWorkers(t *testing.T) {
+	if panelAdmin("www") || panelAdmin("www-data") || !panelAdmin("btpanel") || !panelAdmin("1panel") {
+		t.Fatal("panel path UID and writable GID must identify dedicated panel administrators")
+	}
+}
+
+func TestSystemAndInactiveApache(t *testing.T) {
+	root := t.TempDir()
+	var body strings.Builder
+	for _, name := range []string{"_", "localhost", "127.0.0.1", "::1", "172.18.0.1", "phpmyadmin", "default"} {
+		body.WriteString("server {listen 80;server_name " + name + ";}\n")
+	}
+	body.WriteString("server {listen 443 ssl;server_name web.example.com;ssl_certificate /etc/default.crt;}")
+	put(t, root, "etc/default.crt", certificate(t, "other.example.com", 9, true))
+	put(t, root, "etc/nginx/nginx.conf", body.String())
+	for _, path := range []string{"www/server/panel/vhost/apache/web.conf", "etc/apache2/apache2.conf", "etc/httpd/conf/httpd.conf"} {
+		put(t, root, path, "<VirtualHost *:443>\nServerName mirror.example.com\n</VirtualHost>")
+	}
+	report := Scan(root).Report
+	if report.Status != "completed" || report.SkippedCount != 0 || len(report.Sites) != 1 || report.Sites[0].CertificateStatus != "hostname_mismatch" || report.Sites[0].RecoveryMode != "unrecoverable" {
+		t.Fatal(report)
 	}
 }

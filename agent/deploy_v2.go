@@ -50,7 +50,10 @@ func (a client) prepareBinding(ctx context.Context, cfg config, t c.AgentTaskV2,
 	}
 	p := helper.Params{BindingID: t.BindingID, SiteID: t.SiteID, LocalVhostID: t.LocalVhostID, ConfigDigest: t.ConfigDigest, TargetType: t.TargetType, RecoveryMode: t.RecoveryMode, AuthorizationRevision: t.AuthorizationRevision}
 	out, err := a.rpc(ctx, "import_baseline", p)
-	if err != nil || out.SnapshotID == "" || out.ConfigDigest != t.ConfigDigest {
+	if err != nil {
+		return err
+	}
+	if out.SnapshotID == "" || out.ConfigDigest != t.ConfigDigest {
 		return invalidConfig
 	}
 	dir := a.siteDir(t.SiteID)
@@ -100,13 +103,42 @@ func (a client) taskBinding(cfg config, t c.AgentTaskV2) (binding, *takeover, er
 	return b, &meta, nil
 }
 
-func (a client) prepareTaskCSR(cfg config, t c.AgentTaskV2) (c.AgentCSRV2Request, error) {
+func (a client) prepareTaskCSR(ctx context.Context, cfg config, t c.AgentTaskV2) (c.AgentCSRV2Request, error) {
 	var in c.AgentCSRV2Request
 	if (t.OperationID == nil) == (t.OrderID == nil) || t.OperationID != nil && *t.OperationID != t.TaskID || t.OrderID != nil && *t.OrderID != t.TaskID {
 		return in, invalidConfig
 	}
 	b, _, err := a.taskBinding(cfg, t)
-	if err != nil {
+	_, configured := cfg.Bindings[t.BindingID]
+	if configured && err != nil {
+		return in, err
+	}
+	if t.OrderID != nil && t.LocalVhostID == "" {
+		if cfg.Mode != "managed" || a.readonly || a.lastHeartbeat.AgentMode != "managed" {
+			return in, errors.New("READONLY_MODE_DENIED")
+		}
+		id, e := c.LocalSiteID(t.Domain)
+		if e != nil {
+			return in, invalidConfig
+		}
+		dir := filepath.Join(filepath.Dir(a.siteDir(t.SiteID)), id)
+		if !configured {
+			for _, other := range cfg.Bindings {
+				if other.Dir == dir || other.Domain == t.Domain {
+					return in, errors.New("LOCAL_BINDING_REQUIRED")
+				}
+			}
+			b = binding{Dir: dir, Domain: t.Domain, Sans: t.SANs}
+		}
+		if _, statErr := os.Lstat(b.Dir); !configured || os.IsNotExist(statErr) {
+			if b.Dir != dir {
+				return in, errors.New("LOCAL_BINDING_REQUIRED")
+			}
+			if _, e = a.rpc(ctx, "init_site_dir", helper.Params{SiteID: t.SiteID, BindingID: t.BindingID, Domain: t.Domain, AuthorizationRevision: t.AuthorizationRevision}); e != nil {
+				return in, e
+			}
+		}
+	} else if err != nil {
 		return in, err
 	}
 	req, err := prepareCSR(b, c.AgentCSRTask{OrderID: t.TaskID, BindingID: t.BindingID, SiteID: t.SiteID, Domain: t.Domain, SANs: t.SANs, KeyAlgorithm: t.KeyAlgorithm})
@@ -202,7 +234,11 @@ func (a client) deployV2(ctx context.Context, cfg config, t c.AgentTaskV2, dir s
 	name, port := c.VerificationEndpoint(t.Domain, t.TargetType, t.VerifyServerName, t.VerifyPort)
 	if err != nil || genErr != nil || l.DeploymentGeneration < max(b.Generation, gen.AppliedGeneration) || t.AuthorizationRevision < gen.AuthorizationRevision ||
 		name == "" || !slices.Contains([]string{"direct_node", "lb_anycast", "cdn_proxy"}, t.VerifyTopology) || t.CertificateID == nil || *t.CertificateID == uuid.Nil {
-		if err = saveReceipt(failure(*l, "preflight", "LOCAL_PREFLIGHT_FAILED")); err != nil {
+		code := "LOCAL_PREFLIGHT_FAILED"
+		if err != nil && t.LocalVhostID == "" {
+			code = "LOCAL_BINDING_REQUIRED"
+		}
+		if err = saveReceipt(failure(*l, "preflight", code)); err != nil {
 			return err
 		}
 		return a.sendV2(ctx, file, r)

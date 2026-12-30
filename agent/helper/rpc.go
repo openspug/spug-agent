@@ -24,6 +24,7 @@ import (
 const DefaultSocket = "/run/spug-agent/helper.sock"
 
 type Params struct {
+	Domain                string    `json:"domain,omitempty"`
 	BindingID             uuid.UUID `json:"binding_id,omitempty"`
 	SiteID                uuid.UUID `json:"site_id,omitempty"`
 	LocalVhostID          string    `json:"local_vhost_id,omitempty"`

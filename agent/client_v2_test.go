@@ -80,6 +80,7 @@ func TestV2SignedTasks(t *testing.T) {
 	var csrs []c.AgentCSRV2Request
 	var beats []c.HeartbeatV2Request
 	var scans, verified int
+	var running string
 	var repairs []bool
 	rescan, authorized := false, true
 	guard := signing.NewNonceGuard(100)
@@ -97,7 +98,7 @@ func TestV2SignedTasks(t *testing.T) {
 		case "/agent/v2/heartbeat":
 			var in c.HeartbeatV2Request
 			must(t, json.Unmarshal(raw, &in))
-			if in.AgentMode != mode || in.AgentVersion != "2.0.0" || !slices.Contains(in.Capabilities, "nginx") || in.CapabilitiesDetail["nginx"].AutoTakeoverReady != (mode == "managed") || slices.Contains(in.Capabilities, "http_01") != (mode == "managed") {
+			if len(beats) > 0 && (in.AgentMode != mode || in.AgentVersion != "2.0.0" || !slices.Contains(in.Capabilities, "nginx") || in.CapabilitiesDetail["nginx"].AutoTakeoverReady != (mode == "managed") || slices.Contains(in.Capabilities, "http_01") != (mode == "managed")) {
 				t.Fatal(in)
 			}
 			beats = append(beats, in)
@@ -106,7 +107,14 @@ func TestV2SignedTasks(t *testing.T) {
 		case "/agent/v2/discovery":
 			var report c.DiscoveryV2Request
 			must(t, json.Unmarshal(raw, &report))
-			if report.SkippedCount != 2 || len(report.Services) != 1 || len(report.Diagnostics) != 1 || len(report.Certificates) != 1 || len(report.Sites) != 1 {
+			if report.Status == "running" {
+				if report.BatchID != "start" || len(report.Sites) != 0 {
+					t.Fatal(report)
+				}
+				running = report.ScanID
+				break
+			}
+			if report.ScanID != running || report.SkippedCount != 2 || len(report.Services) != 1 || len(report.Diagnostics) != 1 || len(report.Certificates) != 1 || len(report.Sites) != 1 {
 				t.Fatal(report)
 			}
 			scans++
@@ -215,7 +223,7 @@ func TestV2SignedTasks(t *testing.T) {
 	rescan = true
 	a.nextHeartbeat = time.Time{}
 	step()
-	if scans != 2 || len(beats) != 3 || len(beats[1].DriftReports) != 1 || beats[1].DriftReports[0].Status != "repaired" || len(beats[2].DriftReports) != 0 {
+	if scans != 2 || len(beats) != 4 || len(beats[2].DriftReports) != 1 || beats[2].DriftReports[0].Status != "repaired" || len(beats[3].DriftReports) != 0 {
 		t.Fatal(beats)
 	}
 	rescan = false
@@ -223,13 +231,18 @@ func TestV2SignedTasks(t *testing.T) {
 	policy()
 	a.nextHeartbeat = time.Time{}
 	step()
-	if !slices.Equal(repairs, []bool{true, true, false}) || len(beats[3].DriftReports) != 0 {
+	if !slices.Equal(repairs, []bool{true, true, false}) || len(beats[4].DriftReports) != 0 {
 		t.Fatal(repairs, beats)
 	}
 	for i, want := range []string{"prepared", "provisioned", "cleaned", "repaired", "repaired", "detected"} {
 		if receipts[i].Status != want {
 			t.Fatal(receipts)
 		}
+	}
+	task.Type, task.TaskID = "prepare_csr", uuid.New()
+	step()
+	if last := receipts[len(receipts)-1]; last.ErrorCode != "READONLY_MODE_DENIED" || last.Status != "failed" {
+		t.Fatal(last)
 	}
 	authorized = false
 	if err = a.cycle(t.Context(), dir, path, false); err == nil || len(repairs) != 3 {
@@ -392,7 +405,7 @@ func TestV2RechecksFailedServicesAndReportsRescanImmediately(t *testing.T) {
 			must(t, json.NewDecoder(r.Body).Decode(&in))
 			ready = append(ready, in.CapabilitiesDetail["nginx"].Ready)
 			mode := "managed"
-			if len(ready) == 4 {
+			if len(ready) == 6 {
 				mode = "readonly"
 			}
 			// The control plane keeps rescan_requested set until discovery arrives.
@@ -416,8 +429,46 @@ func TestV2RechecksFailedServicesAndReportsRescanImmediately(t *testing.T) {
 		a.nextHeartbeat = time.Time{}
 		must(t, a.syncV2(t.Context(), config{Mode: "managed", Discover: true}, false))
 	}
-	if checks != 3 || scans != 3 || !slices.Equal(ready, []bool{false, true, true, false}) || !a.readonly {
+	if checks != 3 || scans != 6 || !slices.Equal(ready, []bool{false, false, false, true, true, false}) || !a.readonly {
 		t.Fatal(checks, scans, ready, a.readonly)
+	}
+}
+
+func TestDiscoverySilentUntilProbeRecovery(t *testing.T) {
+	var checks, beats int
+	var reports []string
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		enc := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/agent/v2/heartbeat":
+			beats++
+			enc.Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: "managed"}, DiscoverEnabled: true})
+		case "/agent/v2/discovery":
+			var in c.DiscoveryV2Request
+			must(t, json.NewDecoder(r.Body).Decode(&in))
+			reports = append(reports, in.Status)
+			enc.Encode(c.ActionResponse{Status: "accepted"})
+		default:
+			t.Fatal(r.URL.Path)
+		}
+	})
+	a.helperRPC = func(context.Context, string, helper.Params) (helper.Result, error) {
+		checks++
+		inv := helper.Result{Report: c.DiscoveryV2Request{Status: "partial", Services: []c.DiscoveredService{{Type: "nginx"}}}}
+		if checks == 4 {
+			inv.Ready, inv.Report.Status = []string{"nginx"}, "completed"
+		}
+		return inv, nil
+	}
+	for i := range 5 {
+		a.nextHeartbeat = time.Time{}
+		must(t, a.syncV2(t.Context(), config{Mode: "managed", Discover: true}, false))
+		if i < 3 && len(reports) != 2 {
+			t.Fatal("repeated unready discovery", reports)
+		}
+	}
+	if checks != 4 || beats != 7 || !slices.Equal(reports, []string{"running", "partial", "running", "completed"}) {
+		t.Fatal(checks, beats, reports)
 	}
 }
 
@@ -484,7 +535,7 @@ func TestHelperUnavailableWithDetectedNginx(t *testing.T) {
 			var in c.HeartbeatV2Request
 			must(t, json.NewDecoder(r.Body).Decode(&in))
 			d := in.CapabilitiesDetail["nginx"]
-			if !d.Detected || d.Ready || d.ConfigTestReady || d.ReloadReady || d.AutoTakeoverReady || d.Reason != "HELPER_UNAVAILABLE" || slices.Contains(in.Capabilities, "nginx") {
+			if beats > 1 && (!d.Detected || d.Ready || d.ConfigTestReady || d.ReloadReady || d.AutoTakeoverReady || d.Reason != "HELPER_UNAVAILABLE" || slices.Contains(in.Capabilities, "nginx")) {
 				t.Fatal("incorrect helper failure report", in)
 			}
 			enc.Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: "managed"}, DiscoverEnabled: true})
@@ -492,6 +543,10 @@ func TestHelperUnavailableWithDetectedNginx(t *testing.T) {
 			scans++
 			var report c.DiscoveryV2Request
 			must(t, json.NewDecoder(r.Body).Decode(&report))
+			if report.Status == "running" {
+				enc.Encode(c.ActionResponse{Status: "accepted"})
+				return
+			}
 			if report.Status != "partial" || len(report.Sites) != 1 || !slices.Contains(report.Diagnostics, c.DiscoveryDiagnostic{Code: "HELPER_UNAVAILABLE", Count: 1}) {
 				t.Fatal(report)
 			}
@@ -508,7 +563,7 @@ func TestHelperUnavailableWithDetectedNginx(t *testing.T) {
 	must(t, a.syncV2(t.Context(), cfg, true))
 	a.nextHeartbeat = time.Time{}
 	must(t, a.syncV2(t.Context(), cfg, false))
-	if beats != 2 || scans != 1 || a.inventory != nil {
+	if beats != 3 || scans != 2 || a.inventory != nil {
 		t.Fatal(beats, scans, a.inventory)
 	}
 }
@@ -552,5 +607,64 @@ func TestNginxCapabilityRequiresVerifiedInstance(t *testing.T) {
 	d := detail["nginx"]
 	if !slices.Contains(caps, "nginx") || !d.Ready || !d.ConfigTestReady || !d.ReloadReady || !d.AutoTakeoverReady || d.Reason != "" || d.ErrorFile != "" {
 		t.Fatal(caps, d)
+	}
+}
+
+func TestManualWildcardCSR(t *testing.T) {
+	id := uuid.New()
+	task := c.AgentTaskV2{Type: "prepare_csr", OrderID: &id, TaskID: id, SiteID: uuid.New(), BindingID: uuid.New(), AuthorizationRevision: 1, Domain: "*.example.org", SANs: []string{"*.example.org"}, KeyAlgorithm: "ECDSA_P256"}
+	a := client{siteRoot: t.TempDir(), lastHeartbeat: c.HeartbeatResponse{AgentMode: "managed"}}
+	calls := 0
+	a.helperRPC = func(_ context.Context, method string, p helper.Params) (helper.Result, error) {
+		calls++
+		if method != "init_site_dir" || p.Domain != task.Domain || p.BindingID != task.BindingID || p.SiteID != task.SiteID {
+			t.Fatal(method, p)
+		}
+		return helper.Result{}, directory(filepath.Join(a.siteRoot, "_wildcard.example.org"))
+	}
+	if _, err := a.prepareTaskCSR(t.Context(), config{Mode: "readonly"}, task); err == nil || err.Error() != "READONLY_MODE_DENIED" || calls != 0 {
+		t.Fatal(err, calls)
+	}
+	req, err := a.prepareTaskCSR(t.Context(), config{Mode: "managed"}, task)
+	must(t, err)
+	if calls != 1 || !strings.Contains(req.CSRPEM, "CERTIFICATE REQUEST") || strings.Contains(req.CSRPEM, "PRIVATE KEY") {
+		t.Fatal("CSR boundary")
+	}
+	_, err = readFile(filepath.Join(a.siteRoot, "_wildcard.example.org/pending", id.String(), "privkey.pem"), true)
+	must(t, err)
+}
+
+func TestPollTriggersScanBeforeNextHeartbeat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	must(t, save(path, []byte("agent_mode: managed\ndiscover_unmanaged_enabled: true\n")))
+	var events []string
+	a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		enc := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/agent/v2/tasks/poll":
+			w.Header().Set("X-Rescan-Requested", "true")
+			enc.Encode(c.PollV2Response{Tasks: []c.AgentTaskV2{}})
+		case "/agent/v2/heartbeat":
+			enc.Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: "managed"}, DiscoverEnabled: true})
+		case "/agent/v2/discovery":
+			var report c.DiscoveryV2Request
+			must(t, json.NewDecoder(r.Body).Decode(&report))
+			events = append(events, report.Status)
+			enc.Encode(c.ActionResponse{Status: "accepted"})
+		default:
+			t.Fatal(r.URL.Path)
+		}
+	})
+	a.v2, a.discoverEnabled = true, true
+	a.lastHeartbeat.AgentMode = "managed"
+	a.nextHeartbeat = time.Now().Add(time.Minute)
+	a.nextDiscovery = a.nextHeartbeat
+	a.helperRPC = func(_ context.Context, method string, _ helper.Params) (helper.Result, error) {
+		events = append(events, method)
+		return helper.Result{Report: c.DiscoveryV2Request{Status: "completed"}}, nil
+	}
+	must(t, a.cycle(t.Context(), t.TempDir(), path, false))
+	if !slices.Equal(events, []string{"running", "inspect_instances", "completed"}) {
+		t.Fatal(events)
 	}
 }

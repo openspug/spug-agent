@@ -53,7 +53,7 @@ func signalNginxMaster(i discovery.Instance, sig syscall.Signal) (bool, error) {
 }
 
 func (s *service) action(i discovery.Instance, reload bool, out *Result) error {
-	if !s.trusted(i.Config) {
+	if !s.trusted(i.Config) || i.Type == "files_hook" && !admin(i.Config, s.root, os.Geteuid()) {
 		return unsafe
 	}
 	if reload {
@@ -117,7 +117,7 @@ func (s *service) action(i discovery.Instance, reload bool, out *Result) error {
 		}
 	}
 	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&0111 == 0 || !s.trusted(path) {
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&0111 == 0 || !admin(path, s.root, os.Geteuid()) {
 		return failure("UNTRUSTED_PROGRAM")
 	}
 	if reload && i.Type == "nginx" && i.MainPID == 0 && i.MasterPID > 0 && s.signalMaster != nil {
