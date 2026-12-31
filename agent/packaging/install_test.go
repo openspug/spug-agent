@@ -157,7 +157,16 @@ config=policy
 cleanup() { :; }
 install() { cp "$7" "$8"; }
 systemctl() { echo "$*"; }
+chgrp() { :; }
+chown() { [ "$1" = spug-agent:spug-agent ] && [ "$(cat "$2")" = spug_agt_test ]; }
 agent() {
+    if [ "$1" = verify-identity ]; then
+        case "$5" in
+            verified) echo "Verified host verified (agent_id=id) -> $3/app/servers" ;;
+            unavailable) return 1 ;;
+            *) echo unauthorized ;;
+        esac
+    fi
     if [ "$1" = setup ]; then
         [ ! -e identity.json ] && [ ! -e agent.key ] || exit 2
         echo "$*"
@@ -179,6 +188,12 @@ agent() {
 		{"preserve", managed, "--token-prompt", managed, ""},
 		{"switch", readonly, "--mode managed --discover", managed, ""},
 		{"insert", "{}\n", "--mode managed --discover", managed, ""},
+		{"reuse", readonly, "--mode managed --discover --name verified --install-code spug_agt_test", managed, ""},
+		{"revoked", managed, "--name revoked --install-code spug_agt_test", managed, ""},
+		{"auto-restore", managed, "--name enroll-failed --install-code spug_agt_test", managed, ""},
+		{"network", managed, "--name unavailable --install-code spug_agt_test", "", "Existing credentials were preserved"},
+		{"ambiguous code", managed, "--token-prompt --install-code spug_agt_test", "", "choose only one"},
+		{"ambiguous file", managed, "--token-file private --install-code spug_agt_test", "", "choose only one"},
 		{"reenroll", managed, "--re-enroll --token-file private", managed, ""},
 		{"enroll-failed", managed, "--re-enroll --token-file private --name enroll-failed", managed, ""},
 		{"fresh-scan-failed", managed, "--token-file private --name discovery-failed", managed, ""},
@@ -202,15 +217,24 @@ agent() {
 			cmd.Dir, cmd.Stdin = dir, strings.NewReader(script)
 			out, err := cmd.CombinedOutput()
 			log := string(out)
+			if strings.Contains(log, "spug_agt_test") {
+				t.Fatal("install code in child arguments or output")
+			}
+			if tc.name == "reuse" && !strings.Contains(log, "Verified host verified (agent_id=id)") {
+				t.Fatal(log)
+			}
+			if tc.name == "network" && (read(t, filepath.Join(dir, "identity.json")) != "id" || read(t, filepath.Join(dir, "agent.key")) != "key") {
+				t.Fatal("credentials lost")
+			}
 			if tc.failure != "" {
 				if err == nil || !strings.Contains(log, tc.failure) || strings.Contains(log, "stop spug-agent.service") {
 					t.Fatalf("expected %q before stopping the service: %v %s", tc.failure, err, log)
 				}
 				return
 			}
-			if tc.name == "enroll-failed" || tc.name == "discovery-failed" || tc.name == "fresh-scan-failed" {
+			if tc.name == "auto-restore" || tc.name == "enroll-failed" || tc.name == "discovery-failed" || tc.name == "fresh-scan-failed" {
 				prefix := ""
-				if tc.name != "enroll-failed" {
+				if tc.name != "enroll-failed" && tc.name != "auto-restore" {
 					prefix = "new"
 				}
 				if err == nil || !strings.Contains(log, "enable --now spug-agent\n") ||
@@ -222,10 +246,18 @@ agent() {
 			if err != nil || !strings.Contains(log, "restart spug-agent-helper.service") || read(t, filepath.Join(dir, "policy")) != tc.after {
 				t.Fatalf("policy or service update failed: %v %s", err, log)
 			}
-			if tc.name == "reenroll" {
+			if tc.name == "reenroll" || tc.name == "revoked" {
+				file := "private"
+				if tc.name == "revoked" {
+					file = "./install-code"
+					info, err := os.Stat(filepath.Join(dir, file))
+					if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || read(t, filepath.Join(dir, "identity.json")) != "newid" {
+						t.Fatal(err, log)
+					}
+				}
 				backups, _ := filepath.Glob(filepath.Join(dir, ".enrollment.*"))
 				if len(backups) != 1 || read(t, filepath.Join(backups[0], "identity.json")) != "id" || read(t, filepath.Join(backups[0], "agent.key")) != "key" ||
-					!strings.Contains(log, "stop spug-agent.service") || !strings.Contains(log, "--token-file private\nenable --now spug-agent\n") {
+					!strings.Contains(log, "stop spug-agent.service") || !strings.Contains(log, "--token-file "+file+"\nenable --now spug-agent\n") {
 					t.Fatal(log)
 				}
 				if info, err := os.Stat(backups[0]); err != nil || info.Mode().Perm() != 0700 {

@@ -14,6 +14,7 @@ api=${SPUG_API_URL:-https://ssl.spug.dev}
 name=$(hostname)
 prompt=false
 token_file=
+install_code=
 re_enroll=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -22,6 +23,7 @@ while [ "$#" -gt 0 ]; do
         --mode) [ "$#" -ge 2 ] || fail "missing mode"; MODE=$2; mode_set=true; shift ;;
         --api) [ "$#" -ge 2 ] || fail "missing origin"; api=$2; shift ;;
         --name) [ "$#" -ge 2 ] || fail "missing name"; name=$2; shift ;;
+        --install-code) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing install code"; install_code=$2; shift ;;
         --token-prompt) prompt=true ;;
         --token-file) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing token file"; token_file=$2; shift ;;
         --re-enroll) re_enroll=true ;;
@@ -29,11 +31,11 @@ while [ "$#" -gt 0 ]; do
             cat <<'USAGE'
 Usage: install.sh [--mode managed|readonly] [--discover|--no-discover]
                   [--api HTTPS_ORIGIN] [--name HOST]
-                  [--token-prompt | --token-file PATH] [--re-enroll]
+                  [--install-code CODE | --token-prompt | --token-file PATH] [--re-enroll]
 Fresh installs default to managed discovery. Upgrades preserve local policy
 unless explicitly changed. A token enrolls and starts a new agent.
-Only --re-enroll replaces an existing registration. Use --token-prompt
-or --token-file PATH (0600, owned by spug-agent) with a new token.
+--install-code verifies and reuses a valid identity or replaces a revoked one.
+Use --re-enroll to force replacement. Token files must be 0600, owned by spug-agent.
 USAGE
             exit 0 ;;
         *) fail "unknown option" ;;
@@ -42,7 +44,8 @@ USAGE
 done
 case "$MODE" in managed|readonly) ;; *) fail "invalid mode" ;; esac
 [ "$prompt" = false ] || [ -z "$token_file" ] || fail "choose --token-prompt or --token-file"
-[ "$re_enroll" = false ] || [ "$prompt" = true ] || [ -n "$token_file" ] || fail "--re-enroll requires --token-prompt or --token-file"
+[ -z "$install_code" ] || { [ "$prompt" = false ] && [ -z "$token_file" ]; } || fail "choose only one install credential"
+[ "$re_enroll" = false ] || [ "$prompt" = true ] || [ -n "$token_file" ] || [ -n "$install_code" ] || fail "--re-enroll requires --token-prompt, --token-file or --install-code"
 
 [ "$(uname -s)" = Linux ] || fail "Linux is required"
 [ "$(id -u)" = 0 ] || fail "run as root (sudo sh)"
@@ -303,8 +306,28 @@ if [ -f "$rule" ] && [ ! -L "$rule" ]; then
     fi
 fi
 state=/var/lib/spug-agent
+if [ -n "$install_code" ] && [ "$re_enroll" = false ] && [ -f "$state/identity.json" ]; then
+    [ -f "$state/agent.key" ] || fail "missing agent.key, check local credentials"
+    verification=$(/usr/local/bin/spug-agent verify-identity --api "$api" --name "$name") ||
+        fail "Identity check failed. Check the network and API. Existing credentials were preserved."
+    case "$verification" in
+        unauthorized) re_enroll=true ;;
+        "Verified host "*) printf '%s\n' "$verification" ;;
+        *) fail "Unexpected identity check response. Existing credentials were preserved." ;;
+    esac
+fi
+if [ -n "$install_code" ] && { [ "$re_enroll" = true ] || [ ! -f "$state/identity.json" ]; }; then
+    token_file="$tmp/install-code"
+    (umask 077; printf '%s\n' "$install_code" > "$token_file")
+    unset install_code
+    chmod 0600 "$token_file"
+    chown spug-agent:spug-agent "$token_file"
+    # Allow traversal to the private file without making the directory writable.
+    chgrp spug-agent "$tmp"
+    chmod 0710 "$tmp"
+fi
 if [ "$re_enroll" = false ] && [ -f "$state/identity.json" ]; then
-    printf '%s\n' "Already enrolled. Updated binaries and /etc/spug/agent.yaml, preserving existing credentials. Use --re-enroll with a new token only to replace this registration."
+    printf '%s\n' "Already enrolled. Updated binaries and /etc/spug/agent.yaml, preserving existing credentials. Use --re-enroll only to force replacement."
     systemctl enable --now spug-agent
     systemctl restart spug-agent
 elif [ "$prompt" = true ] || [ -n "$token_file" ]; then

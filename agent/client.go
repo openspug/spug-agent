@@ -190,6 +190,15 @@ func (a client) request(ctx context.Context, verb, method string, in, out any) e
 		return throttled{retryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if method == "enroll" && resp.StatusCode == 401 {
+			var failure c.APIError
+			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&failure) == nil {
+				switch failure.ErrorCode {
+				case "INSTALL_CODE_EXPIRED", "INSTALL_CODE_USED", "INSTALL_CODE_REVOKED", "UNAUTHORIZED":
+					return fmt.Errorf("%w: %s: %s", apiStatus(401), failure.ErrorCode, failure.Hint)
+				}
+			}
+		}
 		return apiStatus(resp.StatusCode)
 	}
 	switch poll := out.(type) {
@@ -525,18 +534,26 @@ func (a client) verifyLease(ctx context.Context, l c.DeploymentLease) (bool, err
 	return err == nil && resp.Authorized, err
 }
 
-func (a *client) run(ctx context.Context, dir, path string, once bool) error {
-	lock, err := lockDir(dir)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
+func (a *client) loadIdentity(dir string) error {
+	var err error
 	if err = loadJSON(filepath.Join(dir, "identity.json"), &a.identity); err != nil {
 		return err
 	}
 	a.key, err = readFile(filepath.Join(dir, "agent.key"), true)
 	if err != nil || len(a.key) != ed25519.PrivateKeySize || a.AgentID == uuid.Nil {
 		return errors.New("invalid agent identity")
+	}
+	return nil
+}
+
+func (a *client) run(ctx context.Context, dir, path string, once bool) error {
+	lock, err := lockDir(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = a.loadIdentity(dir); err != nil {
+		return err
 	}
 	cfg, err := readConfig(path)
 	if err != nil {

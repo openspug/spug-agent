@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,13 +82,43 @@ func enrollUnprivileged(ctx context.Context, cmd string, args []string) error {
 	return child.Run()
 }
 
-func (a *client) initialDiscovery(ctx context.Context, cfg config) error {
-	if err := a.syncV2(ctx, cfg, true); err != nil || a.v2 {
+// Only the initial signed heartbeat decides whether an identity is valid.
+// A later inventory error must never cause re-enrollment.
+func (a *client) initialSync(ctx context.Context, cfg config) error {
+	_, err := a.heartbeatV2(ctx, cfg)
+	if err == apiStatus(404) {
+		if _, err = a.heartbeat(ctx, capabilities(cfg)); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
-	if _, err := a.heartbeat(ctx, capabilities(cfg)); err != nil {
+	if !cfg.Discover {
+		return nil
+	}
+	if a.v2 {
+		err = a.syncV2(ctx, cfg, false)
+	} else {
+		var ack c.ActionResponse
+		err = a.post(ctx, "discovery", c.DiscoveryRequest{Sites: scanSites(a.scanRoot, cfg).Sites}, &ack)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Initial discovery failed. The agent service will retry.")
+	}
+	return nil
+}
+
+func (a *client) verifyIdentity(ctx context.Context, dir, api string, cfg config) error {
+	if err := a.loadIdentity(dir); err != nil {
 		return err
 	}
-	var ack c.ActionResponse
-	return a.post(ctx, "discovery", c.DiscoveryRequest{Sites: scanSites(a.scanRoot, cfg).Sites}, &ack)
+	original := a.API
+	a.API = api
+	if err := a.initialSync(ctx, cfg); err != nil {
+		return err
+	}
+	if original != api {
+		return saveJSON(filepath.Join(dir, "identity.json"), a.identity)
+	}
+	return nil
 }

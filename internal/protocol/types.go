@@ -11,6 +11,15 @@ type ActionResponse struct {
 	Status string `json:"status"`
 }
 
+// APIError defines the structured HTTP error envelope returned by the control plane.
+type APIError struct {
+	ErrorCode string         `json:"error_code"`
+	Message   string         `json:"message"`
+	Hint      string         `json:"hint"`
+	Details   map[string]any `json:"details"`
+	RequestID string         `json:"request_id"`
+}
+
 // AgentView defines the local agent status view emitted by CLI inspection commands.
 type AgentView struct {
 	ID                       uuid.UUID        `json:"id"`

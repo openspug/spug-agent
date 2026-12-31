@@ -719,3 +719,66 @@ bindings:
 		t.Fatal("expected lease below configured deployment_generation to be rejected")
 	}
 }
+
+func TestSetupHeartbeatAndIdentityReuse(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0700))
+	file := filepath.Join(dir, "code")
+	must(t, save(file, []byte("spug_agt_test")))
+	id := uuid.New()
+	var public ed25519.PublicKey
+	var calls []string
+	status := 200
+	old := http.DefaultTransport
+	defer func() { http.DefaultTransport = old }()
+	http.DefaultTransport = recorder(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		raw, err := io.ReadAll(r.Body)
+		must(t, err)
+		if r.URL.Path == "/agent/v1/enroll" {
+			var in c.EnrollRequest
+			must(t, json.Unmarshal(raw, &in))
+			public = in.Ed25519PublicKey
+			w.WriteHeader(201)
+			must(t, json.NewEncoder(w).Encode(c.EnrollResponse{AgentID: id, AgentMode: "managed"}))
+			return
+		}
+		msg := signing.AgentRequest{Method: r.Method, RequestURI: r.RequestURI, AgentID: r.Header.Get("X-Agent-ID"), Timestamp: r.Header.Get("X-Timestamp"), Nonce: r.Header.Get("X-Nonce"), Body: raw}
+		sig, err := base64.StdEncoding.DecodeString(r.Header.Get("X-Signature"))
+		must(t, err)
+		if r.URL.Path != "/agent/v2/heartbeat" || msg.AgentID != id.String() || !signing.VerifyAgentRequest(public, msg, sig, time.Now(), signing.NewNonceGuard(1)) {
+			t.Fatal("invalid heartbeat")
+		}
+		w.WriteHeader(status)
+		must(t, json.NewEncoder(w).Encode(c.HeartbeatV2Response{HeartbeatResponse: c.HeartbeatResponse{AgentMode: "managed"}}))
+	})
+	args := []string{"--state-dir", dir, "--config", filepath.Join(dir, "agent.yaml"), "--api", "https://agent.test", "--name", "edge"}
+	must(t, Run(t.Context(), append([]string{"setup", "--no-discover", "--token-file", file}, args...)))
+	if !slices.Equal(calls, []string{"/agent/v1/enroll", "/agent/v2/heartbeat"}) {
+		t.Fatal(calls)
+	}
+	must(t, Run(t.Context(), append([]string{"verify-identity"}, args...)))
+	if len(calls) != 3 || calls[2] != "/agent/v2/heartbeat" {
+		t.Fatal(calls)
+	}
+	for _, code := range []int{401, 503} {
+		status = code
+		var a client
+		if err := a.verifyIdentity(t.Context(), dir, "https://agent.test", config{Mode: "managed"}); err != apiStatus(code) || a.AgentID != id {
+			t.Fatal(code, err)
+		}
+	}
+}
+
+func TestInstallCodeErrors(t *testing.T) {
+	for _, code := range []string{"INSTALL_CODE_USED", "INSTALL_CODE_EXPIRED", "INSTALL_CODE_REVOKED", "UNAUTHORIZED"} {
+		a := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(401)
+			must(t, json.NewEncoder(w).Encode(c.APIError{ErrorCode: code, Hint: "Generate a new install command."}))
+		})
+		err := a.post(t.Context(), "enroll", c.EnrollRequest{Token: "spug_agt_test"}, new(c.EnrollResponse))
+		if err == nil || !strings.Contains(err.Error(), code) || !strings.Contains(err.Error(), "Generate a new install command.") || strings.Contains(err.Error(), "spug_agt_test") {
+			t.Fatal(err)
+		}
+	}
+}

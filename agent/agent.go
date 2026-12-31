@@ -40,7 +40,7 @@ func Run(ctx context.Context, args []string) error {
 		}
 		domain, args = args[0], args[1:]
 	}
-	enrolling := cmd == "enroll" || cmd == "setup"
+	enrolling := cmd == "enroll" || cmd == "setup" || cmd == "verify-identity"
 	if cmd == "run" || cmd == "rollback" || cmd == "preflight" || enrolling {
 		flags.StringVar(&dir, "state-dir", defaultStateDir, "agent state")
 	}
@@ -57,7 +57,7 @@ func Run(ctx context.Context, args []string) error {
 		flags.StringVar(&root, "scan-dir", "", "configuration root")
 	case "run":
 		flags.BoolVar(&once, "once", false, "one cycle")
-	case "enroll", "setup":
+	case "enroll", "setup", "verify-identity":
 		flags.StringVar(&mode, "mode", "managed", "managed or readonly")
 		flags.BoolVar(&discoveryEnabled, "discover", true, "report discovered sites")
 		flags.BoolVar(&noDiscover, "no-discover", false, "disable discovery")
@@ -113,7 +113,7 @@ func Run(ctx context.Context, args []string) error {
 		return a.run(ctx, dir, path, once)
 	}
 	if enrolling {
-		if (file != "") == prompt {
+		if cmd != "verify-identity" && (file != "") == prompt {
 			return errors.New("choose --token-file or --token-prompt")
 		}
 		if name == "" || api == "" {
@@ -140,6 +140,16 @@ func Run(ctx context.Context, args []string) error {
 		if os.Geteuid() == 0 && path == defaultConfig {
 			return enrollUnprivileged(ctx, cmd, args)
 		}
+		if cmd == "verify-identity" {
+			if err = a.verifyIdentity(ctx, dir, api, cfg); err == apiStatus(401) {
+				fmt.Println("unauthorized")
+				return nil
+			} else if err != nil {
+				return fmt.Errorf("cannot verify existing agent, check network and API: %w", err)
+			}
+			fmt.Printf("Verified host %s (agent_id=%s) -> %s/app/servers\n", name, a.AgentID, strings.TrimRight(api, "/"))
+			return nil
+		}
 		secret, e := token(file, prompt, os.Stdin)
 		if e != nil {
 			return e
@@ -148,16 +158,21 @@ func Run(ctx context.Context, args []string) error {
 		if e = a.enroll(ctx, dir, name, secret, capabilities(cfg)); e != nil {
 			return e
 		}
+		if cmd == "setup" {
+			if e = a.initialSync(ctx, cfg); e != nil {
+				return fmt.Errorf("enrolled but initial heartbeat failed: %w", e)
+			}
+			fmt.Fprintf(os.Stderr, "Enrolled host %s (agent_id=%s) -> %s/app/servers\n", name, a.AgentID, strings.TrimRight(api, "/"))
+		} else if cfg.Discover {
+			if err := a.initialSync(ctx, cfg); err != nil {
+				fmt.Fprintln(os.Stderr, "Initial heartbeat failed. The agent service will retry.")
+			}
+		}
 		if e = enc.Encode(a.identity); e != nil {
 			return e
 		}
 		if cfg.Mode != "" && a.AgentMode != cfg.Mode {
 			return errors.New("enrolled readonly, align the local agent_mode with the enrollment token")
-		}
-		if cfg.Discover {
-			if err := a.initialDiscovery(ctx, cfg); err != nil {
-				fmt.Fprintln(os.Stderr, "Initial discovery failed. The agent service will retry.")
-			}
 		}
 		return nil
 	}
