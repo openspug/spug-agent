@@ -472,8 +472,57 @@ func TestProbeFailureEvidence(t *testing.T) {
 	s.failedProbe("nginx", other)
 	other.ErrorTarget = "another.example.com"
 	s.failedProbe("nginx", other)
-	if s.ProbeErrors["nginx"] != want || s.Report.SkippedCount != 4 || len(s.skips) != 3 || s.skips[want] != 2 {
+	if s.ProbeErrors["nginx"] != want || s.Report.SkippedCount != 0 || s.Report.Status != "partial" || len(s.skips) != 3 || s.skips[want] != 2 {
 		t.Fatal(s.ProbeErrors, s.skips)
+	}
+}
+
+func TestServiceConfigProbes(t *testing.T) {
+	for _, kind := range []string{"postfix", "dovecot", "haproxy"} {
+		i := Instance{Type: kind, MasterPID: 17, Unit: kind, Config: "/etc/test.cfg"}
+		lookup := func(unit string) string {
+			if unit == "postfix" {
+				return "0"
+			}
+			if unit == "postfix@-" || unit == kind {
+				return "17"
+			}
+			t.Fatal(unit)
+			return ""
+		}
+		i.identifyUnit(lookup)
+		if i.MainPID != 17 || i.Unit != kind || i.ReloadStrategy != "systemd" {
+			t.Fatal(i)
+		}
+		expected := []string{"-n"}
+		if kind == "haproxy" {
+			expected = []string{"-c", "-f", i.Config}
+		}
+		failure := i.checkService(func(bin string, args ...string) (string, ProbeError) {
+			if !slices.Equal(args, expected) {
+				t.Fatal(args)
+			}
+			return "", ProbeError{}
+		})
+		if failure.Code != "" {
+			t.Fatal(failure)
+		}
+		failure = i.checkService(func(string, ...string) (string, ProbeError) { return "", ProbeError{Code: "CONFIG_TEST_FAILED"} })
+		s := scanner{Inventory: Inventory{ProbeErrors: map[string]ProbeError{}}, skips: map[ProbeError]int{}}
+		s.failedProbe(kind, failure)
+		if s.ProbeErrors[kind].Code != "CONFIG_TEST_FAILED" || s.Report.SkippedCount != 0 || s.Report.Status == "partial" {
+			t.Fatal(s.Report)
+		}
+	}
+	i := Instance{Type: "postfix", Unit: "postfix", MasterPID: 18}
+	i.identifyUnit(func(unit string) string {
+		if unit == "postfix" {
+			return "0"
+		}
+		return "17"
+	})
+	if i.MainPID != 0 {
+		t.Fatal("unrelated pid accepted")
 	}
 }
 

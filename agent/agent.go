@@ -172,7 +172,7 @@ func Run(ctx context.Context, args []string) error {
 			return e
 		}
 		if cfg.Mode != "" && a.AgentMode != cfg.Mode {
-			return errors.New("enrolled readonly, align the local agent_mode with the enrollment token")
+			return errors.New("enrolled readonly, align the local agent_mode with the install code")
 		}
 		return nil
 	}

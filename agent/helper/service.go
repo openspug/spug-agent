@@ -140,11 +140,19 @@ var hookName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func inspectInstances(inv discovery.Inventory) Result {
 	out := Result{Report: inv.Report, ProbeErrors: inv.ProbeErrors}
+	running := map[string]bool{}
 	for _, i := range inv.Instances {
+		running[i.Type] = running[i.Type] || i.MasterPID > 0 || i.Ready
 		if i.Ready && !slices.Contains(out.Ready, i.Type) {
 			out.Ready = append(out.Ready, i.Type)
 		}
 	}
+	for kind, active := range running {
+		if !active {
+			out.Inactive = append(out.Inactive, kind)
+		}
+	}
+	slices.Sort(out.Inactive)
 	slices.Sort(out.Ready)
 	return out
 }

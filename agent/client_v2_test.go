@@ -434,6 +434,19 @@ func TestV2RechecksFailedServicesAndReportsRescanImmediately(t *testing.T) {
 	}
 }
 
+func TestInactiveServiceDoesNotTriggerReinspection(t *testing.T) {
+	inv := &helper.Result{Report: c.DiscoveryV2Request{Services: []c.DiscoveredService{{Type: "nginx"}, {Type: "postfix"}}}, Ready: []string{"nginx"}, Inactive: []string{"postfix"}}
+	caps, details := capabilityReport(config{Mode: "managed"}, inv)
+	d := details["postfix"]
+	if !inventoryReady(inv) || !d.Detected || d.Ready || d.Reason != "SERVICE_INACTIVE" || slices.Contains(caps, "postfix") {
+		t.Fatal(d, caps)
+	}
+	inv.ProbeErrors = map[string]helper.ProbeError{"nginx": {Code: "CONFIG_TEST_FAILED"}}
+	if inventoryReady(inv) {
+		t.Fatal("missed failing probe")
+	}
+}
+
 func TestDiscoverySilentUntilProbeRecovery(t *testing.T) {
 	var checks, beats int
 	var reports []string

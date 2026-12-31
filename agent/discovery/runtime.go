@@ -464,14 +464,40 @@ func (s *scanner) identify(i *Instance) {
 	case "dovecot":
 		i.Binary = s.binary("/usr/bin/doveconf")
 	}
-	pid := i.MasterPID
-	if pid > 0 {
+	if i.MasterPID > 0 {
 		systemctl := s.binary("/usr/bin/systemctl", "/bin/systemctl")
-		if value, failure := s.probe(systemctl, "show", i.Unit+".service", "-p", "MainPID", "--value"); failure.Code == "" && strings.TrimSpace(value) == strconv.Itoa(pid) {
-			i.MainPID = pid
-			i.ReloadStrategy = "systemd"
-		}
+		i.identifyUnit(func(unit string) string {
+			value, failure := s.probe(systemctl, "show", unit+".service", "-p", "MainPID", "--value")
+			if failure.Code != "" {
+				return ""
+			}
+			return strings.TrimSpace(value)
+		})
 	}
+}
+
+func (i *Instance) identifyUnit(pid func(string) string) {
+	value := pid(i.Unit)
+	// Debian's umbrella unit has no master of its own.
+	if i.Type == "postfix" && value == "0" {
+		value = pid("postfix@-")
+	}
+	if value == strconv.Itoa(i.MasterPID) {
+		i.MainPID = i.MasterPID
+		i.ReloadStrategy = "systemd"
+	}
+}
+
+func (i Instance) checkService(probe func(string, ...string) (string, ProbeError)) ProbeError {
+	args := []string{"-n"}
+	if i.Type == "haproxy" {
+		args = []string{"-c", "-f", i.Config}
+	}
+	_, failure := probe(i.Binary, args...)
+	if failure.Code == "" && i.MainPID <= 0 {
+		failure.Code = "RELOAD_UNAVAILABLE"
+	}
+	return failure
 }
 
 var apacheFile = regexp.MustCompile(`\((/[^\n()]+):[0-9]+\)`)
@@ -507,7 +533,7 @@ func (s *scanner) instance(i Instance) {
 	s.Report.Services = append(s.Report.Services, svc)
 	var extra []string
 	var adapted string
-	if s.root == "/" && s.trusted(i.Config) && s.trusted(i.Binary) && (running || configType(i.Config) == i.Type) {
+	if running && s.root == "/" && s.trusted(i.Config) && s.trusted(i.Binary) {
 		var out string
 		var failure ProbeError
 		switch i.Type {
@@ -529,10 +555,10 @@ func (s *scanner) instance(i Instance) {
 			}
 		case "caddy":
 			adapted, failure = s.probe(i.Binary, "adapt", "--config", i.Config)
+		case "postfix", "dovecot", "haproxy":
+			failure = i.checkService(s.probe)
 		default:
-			if i.MainPID <= 0 {
-				failure.Code = "CONFIG_TEST_FAILED"
-			}
+			return
 		}
 		i.Ready = failure.Code == ""
 		if !i.Ready {

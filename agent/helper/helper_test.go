@@ -257,6 +257,15 @@ func TestReadonlyAndSocketBoundary(t *testing.T) {
 	}
 }
 
+func TestInactiveServiceInventory(t *testing.T) {
+	out := inspectInstances(discovery.Inventory{Instances: map[string]discovery.Instance{
+		"postfix": {Type: "postfix"}, "nginx": {Type: "nginx", MasterPID: 17, Ready: true}, "other": {Type: "nginx"},
+	}})
+	if !slices.Equal(out.Inactive, []string{"postfix"}) || len(out.ProbeErrors) > 0 {
+		t.Fatal(out)
+	}
+}
+
 func TestInspectReadyBaotaWithBrokenStoppedNginx(t *testing.T) {
 	diag := c.DiscoveryDiagnostic{Code: "CONFIG_TEST_FAILED", Count: 1, ErrorFile: "nginx.conf", ErrorLine: 8}
 	out := inspectInstances(discovery.Inventory{

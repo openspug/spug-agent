@@ -4,12 +4,7 @@
 
 ## 安装与接管
 
-1. 在控制台生成一次性注册码。在已授权的 Linux 主机上下载并检查安装脚本，再执行安装命令。请在隐藏提示中输入注册码，切勿写入命令、日志或对话。
-
-```sh
-curl -fsSLo install.sh https://ssl.spug.dev/install.sh
-sudo sh install.sh --mode managed --discover --api https://ssl.spug.dev --name "$(hostname)" --token-prompt
-```
+1. 在控制台「服务器 → 连接服务器 → 自己复制安全命令」生成安装命令，在获授权的 Linux 主机上核对并执行。默认安装码一小时内有效且仅能使用一次，明文仅在生成时可见。请勿分享命令或写入日志。
 
 2. 用 `spug-agent preflight`、`spug-agent discover` 和控制台核对站点、证书、冲突及跳过原因。新装默认托管并发现，可用 `--mode readonly` 限制为只读或用 `--no-discover` 关闭上报。升级时省略参数会保留原有策略。已安装时可用 `spug-agent setup` 注册，批量注册可用 `--token-file` 指向服务账户可读的私有文件。
 3. 由管理员在控制台确认接管。普通站点优先 HTTP-01，通配符或端口 80 不可达时使用 DNS-01。接管后默认自动续签。遇到阻碍请用 `spug onboard diagnose --site <id>`，禁止改用 Certbot、acme.sh、面板签发或手改配置绕过 Spug。

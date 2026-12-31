@@ -133,7 +133,10 @@ func capabilityReport(cfg config, inventory *helper.Result, fallback ...c.Discov
 				d.AutoTakeoverReady = cfg.Mode == "managed" && (srv.Type == "nginx" || srv.Type == "apache")
 			} else if probe := inventory.ProbeErrors[srv.Type]; probe.Code != "" {
 				d.Reason = probe.Code
+				d.ConfigTestReady = probe.Code == "RELOAD_UNAVAILABLE"
 				d.ErrorFile, d.ErrorLine, d.ErrorTarget = probe.ErrorFile, probe.ErrorLine, probe.ErrorTarget
+			} else if slices.Contains(inventory.Inactive, srv.Type) {
+				d.Reason = "SERVICE_INACTIVE"
 			}
 			detail[srv.Type] = d
 		}

@@ -96,8 +96,12 @@ func (s *scanner) failedProbe(kind string, failure ProbeError) {
 	if _, ok := s.ProbeErrors[kind]; !ok {
 		s.ProbeErrors[kind] = failure
 	}
-	s.skips[failure]++
-	s.Report.SkippedCount++
+	// Only an incomplete web probe invalidates a virtual host inventory.
+	switch kind {
+	case "nginx", "apache", "caddy":
+		s.skips[failure]++
+		s.Report.Status = "partial"
+	}
 }
 
 func (s *scanner) absolute(path string) string {

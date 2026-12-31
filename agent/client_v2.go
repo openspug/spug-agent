@@ -75,7 +75,7 @@ func inventoryReady(inv *helper.Result) bool {
 		return false
 	}
 	for _, service := range inv.Report.Services {
-		if !slices.Contains(inv.Ready, service.Type) {
+		if !slices.Contains(inv.Ready, service.Type) && !slices.Contains(inv.Inactive, service.Type) {
 			return false
 		}
 	}
@@ -167,7 +167,6 @@ func (a *client) syncV2(ctx context.Context, cfg config, once bool) error {
 				report.Status = "partial"
 			}
 			report.Diagnostics = append(report.Diagnostics, c.DiscoveryDiagnostic{Code: "HELPER_UNAVAILABLE", Count: 1})
-			report.SkippedCount++
 		}
 		if _, err := a.heartbeatV2(ctx, cfg); err != nil {
 			return err

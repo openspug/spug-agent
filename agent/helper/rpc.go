@@ -46,6 +46,7 @@ type ProbeError = discovery.ProbeError
 // serialize internal discovery objects, file contents or command output.
 type Result struct {
 	Report              c.DiscoveryV2Request  `json:"report,omitzero"`
+	Inactive            []string              `json:"inactive,omitempty"`
 	Ready               []string              `json:"ready,omitempty"`
 	ProbeErrors         map[string]ProbeError `json:"probe_errors,omitempty"`
 	Status              string                `json:"status,omitempty"`

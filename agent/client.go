@@ -240,7 +240,7 @@ func token(file string, prompt bool, stdin io.Reader) (string, error) {
 	if prompt {
 		if f, ok := stdin.(*os.File); ok {
 			if info, e := f.Stat(); e == nil && info.Mode()&os.ModeCharDevice != 0 {
-				fmt.Fprint(os.Stderr, "Enrollment token: ")
+				fmt.Fprint(os.Stderr, "Install code: ")
 				restore, e := hideInput(f)
 				if e != nil {
 					return "", e
@@ -250,7 +250,7 @@ func token(file string, prompt bool, stdin io.Reader) (string, error) {
 		}
 		line, more, e := bufio.NewReader(stdin).ReadLine()
 		if more || e != nil || len(line) >= 4096 {
-			return "", errors.New("invalid enrollment token")
+			return "", errors.New("invalid install code")
 		}
 		data = line
 	} else {
